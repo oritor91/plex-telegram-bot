@@ -366,8 +366,14 @@ def make_app(sc: Scout) -> web.Application:
 
     @r.get("/titles")
     async def titles(_):
-        return J(cat.q("""SELECT t.*, COUNT(i.id) items, MAX(i.posted_at) latest FROM titles t
-                          LEFT JOIN items i ON i.title_key=t.title_key GROUP BY t.title_key ORDER BY latest DESC"""))
+        rows = cat.q("""SELECT t.rowid AS id, t.*, COUNT(DISTINCT i.id) items, MAX(i.posted_at) latest,
+                                GROUP_CONCAT(DISTINCT COALESCE(i.season, CASE WHEN i.episode IS NOT NULL THEN 1 END)) seasons_posted,
+                                SUM(CASE WHEN j.state IN ('queued','running','paused') THEN 1 ELSE 0 END) downloading
+                         FROM titles t LEFT JOIN items i ON i.title_key=t.title_key
+                         LEFT JOIN jobs j ON j.item_id=i.id GROUP BY t.title_key ORDER BY latest DESC""")
+        for r in rows:  # "3,1,2" -> [1, 2, 3]
+            r["seasons_posted"] = sorted({int(x) for x in (r["seasons_posted"] or "").split(",") if x.isdigit()})
+        return J(rows)
 
     @r.post("/titles/{key}")
     async def set_title(req):

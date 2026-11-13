@@ -254,10 +254,32 @@ async def start_bot(sc) -> Application:
 
     @guard
     async def cmd_follow(update: Update, ctx):
-        rows = cat.followed()
+        text, kb = follow_list()
+        await update.message.reply_text(text, reply_markup=kb)
+
+    def _seasons_label(t: dict) -> str:
+        fs = t.get("follow_seasons")
+        return "all seasons" if not fs else "season" + ("s " if "," in fs else " ") + ", ".join(fs.split(","))
+
+    def follow_list():
+        rows = cat.q("SELECT rowid AS id, * FROM titles WHERE follow=1 ORDER BY name")
         if not rows:
-            return await update.message.reply_text("Not following anything. Tap ☆ Follow on a card.")
-        await update.message.reply_text("Following:\n" + "\n".join(f"⭐ {r['name']}" for r in rows))
+            return "Not following anything. Tap ☆ Follow on a card, or ask me in plain words.", None
+        return "Following (tap one to change it):", Kb([[Btn(f"★ {r['name']} · {_seasons_label(r)}", callback_data=f"fm:{r['id']}")] for r in rows])
+
+    def follow_manage(rid: int):
+        t = cat.one("SELECT rowid AS id, * FROM titles WHERE rowid=?", rid)
+        posted = sorted({r["s"] for r in cat.q("SELECT DISTINCT COALESCE(season, 1) s FROM items WHERE title_key=? AND episode IS NOT NULL", t["title_key"])})
+        picked = {int(x) for x in (t["follow_seasons"] or "").split(",") if x}
+        on = bool(t["follow"])
+        chips = [Btn(("✅ " if on and not picked else "") + "All", callback_data=f"ft:{rid}:all")]
+        chips += [Btn(("✅ " if on and s in picked else "") + f"S{s:02}", callback_data=f"ft:{rid}:{s}") for s in posted]
+        rows = [chips[i:i + 5] for i in range(0, len(chips), 5)]
+        rows.append([Btn("⬇️ Get missing now", callback_data=f"ft:{rid}:fill"),
+                     Btn("✖ Stop following" if on else "☆ Follow", callback_data=f"ft:{rid}:{'off' if on else 'all'}")])
+        rows.append([Btn("‹ Back", callback_data="fl")])
+        state = f"Following · {_seasons_label(t)}" if on else "Not following"
+        return f"{t['name']}\n{state}\nTap seasons to choose which download by themselves.", Kb(rows)
 
     def queue_jobs():
         return cat.q("""SELECT * FROM jobs WHERE state IN ('queued','running','paused') OR finished_at>?
@@ -339,6 +361,44 @@ async def start_bot(sc) -> Application:
             try:
                 await qy.edit_message_text(queue_text(), parse_mode="HTML", reply_markup=queue_kb())
             except Exception:  # noqa: BLE001  (message not modified)
+                pass
+            return
+        if data == "fl" or data[:3] in ("fm:", "ft:"):
+            kind, _, rest = data.partition(":")
+            note = None
+            if kind == "ft":
+                rid_s, _, what = rest.partition(":")
+                rid = int(rid_s)
+                t = cat.one("SELECT rowid AS id, * FROM titles WHERE rowid=?", rid)
+                picked = {int(x) for x in (t["follow_seasons"] or "").split(",") if x}
+                if what == "off":
+                    cat.x("UPDATE titles SET follow=0, follow_seasons=NULL WHERE rowid=?", rid); note = "Stopped following"
+                elif what == "all":
+                    cat.x("UPDATE titles SET follow=1, follow_seasons=NULL WHERE rowid=?", rid); note = "Following all seasons"
+                elif what == "fill":
+                    note = "Nothing missing" if not t["follow"] else None
+                else:
+                    s = int(what)
+                    picked = {s} if not t["follow"] or not picked else (picked ^ {s})
+                    if picked:
+                        cat.x("UPDATE titles SET follow=1, follow_seasons=? WHERE rowid=?", ",".join(map(str, sorted(picked))), rid)
+                        note = "Following season(s) " + ", ".join(map(str, sorted(picked)))
+                    else:
+                        cat.x("UPDATE titles SET follow=0, follow_seasons=NULL WHERE rowid=?", rid); note = "Stopped following"
+                if what != "off" and cat.one("SELECT follow FROM titles WHERE rowid=?", rid)["follow"]:
+                    n = await sc.gap_fill(t["title_key"])
+                    note = (note + " · " if note else "") + (f"{n} episode(s) queued" if n else ("nothing missing" if what == "fill" else ""))
+                await qy.answer((note or "").strip(" ·")[:190])
+                text, kb = follow_manage(rid)
+            elif kind == "fm":
+                await qy.answer()
+                text, kb = follow_manage(int(rest))
+            else:
+                await qy.answer()
+                text, kb = follow_list()
+            try:
+                await qy.edit_message_text(text, reply_markup=kb)
+            except Exception:  # noqa: BLE001  (not modified)
                 pass
             return
         kind, _, rest = data.partition(":")

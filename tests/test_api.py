@@ -165,3 +165,16 @@ async def test_done_download_remembers_new_folder(scout):
     dest = scout.s.media_root / "shows/The Chef (2020) {tmdb-112646}/Season 03/The Chef - S03E01.mp4"
     await scout._on_done({"id": 1, "item_id": iid}, dest)
     assert scout.cat.title("chef")["folder"] == "shows/The Chef (2020) {tmdb-112646}"
+
+
+async def test_titles_list_posted_seasons_and_downloads(scout):
+    c = await client_for(scout)
+    H = {"Authorization": "Bearer tok"}
+    scout.cat.add_item({"channel_id": -1001, "msg_id": 80, "posted_at": 3, "file_name": "Fauda.S04E01.mkv", "size": 1,
+                        "kind": "episode", "raw_title": "Fauda", "title_key": "fauda", "season": 4, "episode": 1})
+    await c.post("/download", json={"item_id": 1}, headers=H)
+    await c.post("/download", json={"item_id": 1}, headers=H)  # same post twice: still one job, counted once
+    rows = await (await c.get("/titles", headers=H)).json()
+    f = next(r for r in rows if r["title_key"] == "fauda")
+    assert f["seasons_posted"] == [4, 5] and f["items"] == 3 and f["downloading"] == 1 and isinstance(f["id"], int)
+    await c.close()
