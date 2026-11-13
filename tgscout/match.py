@@ -125,6 +125,17 @@ class Matcher:
         """Returns the titles row (inserted/updated) or None when unmatched."""
         if not p.title:
             return None
+        parts = [x.strip() for x in re.split(r"\s[/|]\s", p.title) if x.strip()]
+        if len(parts) > 1:  # "פגוש את הפוקרס / פגוש את ההורים 2": two names for one title
+            import dataclasses
+            for part in parts:
+                if t := await self._resolve_one(dataclasses.replace(p, title=part)):
+                    self.cat.put_alias(title_key(p.title), t["title_key"])
+                    return t
+            return None
+        return await self._resolve_one(p)
+
+    async def _resolve_one(self, p: Parsed) -> dict | None:
         raw_key = title_key(p.title)
         kind = "show" if p.kind == "episode" else "movie"
         if (k := self.cat.resolve_alias(raw_key)) and (t := self.cat.title(k)):

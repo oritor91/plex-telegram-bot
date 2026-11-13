@@ -99,7 +99,13 @@ async def start_bot(sc) -> Application:
 
     @guard
     async def on_text(update: Update, ctx):
-        items = await resolve_links(update.message.text or "")
+        text_in = update.message.text or ""
+        items = await resolve_links(text_in)
+        bare = re.findall(r"https?://t\.me/(?:s/)?([A-Za-z][\w]{3,})/?(?:\s|$)", text_in + " ")
+        if bare and not items:
+            return await update.message.reply_text(
+                f"Watch @{bare[0]} for new shows and movies?",
+                reply_markup=Kb([[Btn("👁 Watch this channel", callback_data=f"wn:{bare[0]}")]]))
         if not items:
             return await update.message.reply_text("Send me t.me links (one per line), forward a video, or try /new.")
         await send_cards(update, items)
@@ -130,6 +136,51 @@ async def start_bot(sc) -> Application:
                         items.append(sc.view_item(it))
                     break
         await send_cards(update, items, "I couldn't reach that video. Send the t.me link instead.")
+        await offer_watch(update, origin)
+
+    async def offer_watch(update: Update, origin):
+        chat = getattr(origin, "chat", None) if origin else None
+        if not chat or chat.type not in ("channel", "supergroup", "group"):
+            return
+        row = cat.one("SELECT enabled FROM channels WHERE id=?", chat.id)
+        if row and row["enabled"]:
+            return
+        await update.effective_message.reply_text(
+            f"Watch <b>{html.escape(chat.title or str(chat.id))}</b> for new shows and movies?", parse_mode="HTML",
+            reply_markup=Kb([[Btn("👁 Watch this channel", callback_data=f"wa:{chat.id}")]]))
+
+    @guard
+    async def on_forward_other(update: Update, ctx):
+        """Any other forwarded post (text, photo): the only useful thing is to offer watching its channel."""
+        await offer_watch(update, update.message.forward_origin)
+
+    @guard
+    async def cmd_watch(update: Update, ctx):
+        ref = " ".join(ctx.args).strip()
+        if not ref:
+            return await update.message.reply_text(
+                "Usage: /watch @channel or a t.me link.\nOr forward me any post from the channel, or open /channels → Browse.")
+        m = re.match(r"https?://t\.me/(?:s/)?([\w\d_]+)/?$", ref)
+        ch = await sc.add_channel(f"@{m.group(1)}" if m else ref)
+        await update.message.reply_text(f"👁 Watching {ch['title']}. Reading its recent posts now; try /new in a minute.")
+
+    def channels_view(browse: list[dict] | None = None):
+        rows = cat.q("""SELECT c.*, COUNT(i.id) n FROM channels c LEFT JOIN items i ON i.channel_id=c.id
+                        WHERE c.enabled=1 OR c.last_msg_id>0 GROUP BY c.id ORDER BY c.enabled DESC, c.title""")
+        kb = [[Btn(("✅ " if r["enabled"] else "⏸ ") + (r["title"] or r["ref"])[:30] + f" · {r['n']}", callback_data=f"ch:{r['id']}")]
+              for r in rows[:20]]
+        if browse is not None:
+            kb += [[Btn("➕ " + d["title"][:34], callback_data=f"wa:{d['id']}")] for d in browse[:15]]
+            text = "Tap a channel to pause/resume it, or ➕ to start watching one you're in."
+        else:
+            kb.append([Btn("➕ Browse my channels", callback_data="br")])
+            text = "Watched channels (tap to pause/resume):" if rows else "Not watching any channels yet."
+        return text, Kb(kb)
+
+    @guard
+    async def cmd_channels(update: Update, ctx):
+        text, kb = channels_view()
+        await update.message.reply_text(text, reply_markup=kb)
 
     @guard
     async def cmd_new(update: Update, ctx):
@@ -214,6 +265,26 @@ async def start_bot(sc) -> Application:
                 pass
             return
         kind, _, rest = data.partition(":")
+        if kind in ("ch", "wa", "wn", "br"):
+            if kind == "ch":
+                cid = int(rest)
+                on = cat.one("SELECT enabled FROM channels WHERE id=?", cid)["enabled"]
+                cat.x("UPDATE channels SET enabled=? WHERE id=?", 0 if on else 1, cid)
+                (sc.watched.discard if on else sc.watched.add)(cid)
+                await qy.answer("Paused" if on else "Watching again")
+                text, kb = channels_view()
+            elif kind == "br":
+                await qy.answer("Loading your channels…")
+                text, kb = channels_view([d for d in await sc.dialogs() if not d["watched"]])
+            else:
+                ch = await sc.add_channel(rest if kind == "wa" else f"@{rest}")
+                await qy.answer(f"Watching {ch['title']}")
+                return await qy.edit_message_text(f"👁 Watching {ch['title']}. Reading its recent posts now; try /new in a minute.")
+            try:
+                await qy.edit_message_text(text, reply_markup=kb)
+            except Exception:  # noqa: BLE001
+                pass
+            return
         item_id = int(rest.split(":")[0])
         item = cat.item(item_id)
         if not item:
@@ -256,6 +327,8 @@ async def start_bot(sc) -> Application:
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("search", cmd_search))
     app.add_handler(CommandHandler("follow", cmd_follow))
+    app.add_handler(CommandHandler("watch", cmd_watch))
+    app.add_handler(CommandHandler("channels", cmd_channels))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("shows", cmd_shows))
     app.add_handler(CommandHandler("notify", cmd_notify))
@@ -263,6 +336,7 @@ async def start_bot(sc) -> Application:
     app.add_handler(CommandHandler(["start", "help"], on_text))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.FORWARDED & (filters.VIDEO | filters.Document.ALL), on_forward))
+    app.add_handler(MessageHandler(filters.FORWARDED, on_forward_other))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     sc.hub.listeners.append(on_event)
 
@@ -272,6 +346,8 @@ async def start_bot(sc) -> Application:
         BotCommand("search", "Search Telegram for a show or movie"),
         BotCommand("queue", "Downloads in progress"),
         BotCommand("follow", "Shows that download automatically"),
+        BotCommand("channels", "Watched channels; browse and add yours"),
+        BotCommand("watch", "Watch a channel: /watch @name"),
         BotCommand("shows", "Shows in the library"),
         BotCommand("notify", "Post a message to the channel"),
         BotCommand("poll", "Post a yes/no poll to the channel"),

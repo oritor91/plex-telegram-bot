@@ -143,6 +143,20 @@ class Scout:
         asyncio.create_task(self.watch_channel(ch))
         return ch
 
+    async def dialogs(self) -> list[dict]:
+        """Channels and groups your account is in, marked watched or not, so they can be added with one tap."""
+        watched = {c["id"]: c for c in self.cat.channels(False)}
+        out = []
+        async for d in self.client.iter_dialogs():
+            if not (d.is_channel or d.is_group):
+                continue
+            uname = getattr(d.entity, "username", None)
+            c = watched.get(d.id)
+            out.append({"id": d.id, "title": d.name, "username": uname and f"@{uname}",
+                        "watched": bool(c and c["enabled"]), "unread": d.unread_count,
+                        "last": int(d.date.timestamp()) if d.date else None})
+        return out
+
     async def search(self, q: str, live: bool = True) -> list[dict]:
         like = f"%{q}%"
         rows = self.cat.q("""SELECT i.* FROM items i LEFT JOIN titles t ON t.title_key=i.title_key
@@ -358,6 +372,10 @@ def make_app(sc: Scout) -> web.Application:
         jid = int(req.match_info["id"])
         (sc.dl.cancel if req.match_info["action"] == "cancel" else sc.dl.retry)(jid)
         return J(cat.one("SELECT * FROM jobs WHERE id=?", jid))
+
+    @r.get("/dialogs")
+    async def dialogs(_):
+        return J(await sc.dialogs())
 
     @r.get("/channels")
     async def channels(_):
