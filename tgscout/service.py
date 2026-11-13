@@ -54,6 +54,7 @@ class Scout:
         self.dl = Downloader(s, cat, self._open_stream, self.hub.publish, self._on_done)
         self.watched: set[int] = set()
         self.started = time.time()
+        self.drive_error: str | None = None
 
     # --- telegram -------------------------------------------------------------------
     async def _open_stream(self, item: dict, offset: int):
@@ -233,7 +234,24 @@ class Scout:
                                   "season": item["season"], "episode": item["episode"], "kind": item["kind"],
                                   "library_dir": str(dest.parent.parent if item["kind"] == "episode" else dest.parent)})
 
+    async def drive_check(self) -> str | None:
+        """Can we write to the incoming folder? macOS privacy (Removable Volumes / Full Disk Access) can block
+        a LaunchAgent silently; better to say so on /health than to fail the first download."""
+        probe = self.s.incoming / ".write-check"
+        def check():
+            self.s.incoming.mkdir(parents=True, exist_ok=True)
+            probe.write_text("ok")
+            probe.unlink()
+        try:
+            await guarded(check, timeout=20)
+            self.drive_error = None
+        except Exception as e:  # noqa: BLE001
+            self.drive_error = f"Can't write to {self.s.incoming}: {e}"
+            log.error(self.drive_error)
+        return self.drive_error
+
     async def start(self):
+        await self.drive_check()
         self.http = aiohttp.ClientSession()
         self.matcher = Matcher(self.s, self.cat, self.http)
         await self.client.connect()
@@ -289,7 +307,7 @@ def make_app(sc: Scout) -> web.Application:
     @r.get("/health")
     async def health(_):
         return J({"ok": True, "authorized": await sc.client.is_user_authorized(), "uptime": int(time.time() - sc.started),
-                  "channels": len(sc.watched), "paused": sc.dl.paused_reason,
+                  "channels": len(sc.watched), "paused": sc.dl.paused_reason, "drive_error": sc.drive_error,
                   "queue": cat.one("SELECT COUNT(*) n FROM jobs WHERE state IN ('queued','running')")["n"]})
 
     @r.get("/new")
