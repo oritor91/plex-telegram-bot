@@ -84,7 +84,7 @@ class Scout:
     async def follow_check(self, item: dict, title: dict) -> dict | None:
         if title["kind"] != "show" or item["episode"] is None or item["dubbed"] and not title["kids"]:
             return None
-        if self.already_have(title, item["season"], item["episode"]):
+        if self.already_have(title, item["season"], item["episode"]) or self.was_cancelled(title, item["season"], item["episode"]):
             return None
         try:
             folder = destination(self.s, title, item).parent.parent
@@ -99,6 +99,13 @@ class Scout:
         return bool(self.cat.one(
             """SELECT 1 FROM jobs j JOIN items i ON i.id=j.item_id
                WHERE i.title_key=? AND i.season IS ? AND i.episode=? AND j.state IN ('queued','running','done')""",
+            title["title_key"], season, episode))
+
+    def was_cancelled(self, title: dict, season, episode) -> bool:
+        """You cancelled this episode (from any channel's copy): automatic downloads leave it alone.
+        Download still works for it when you ask."""
+        return bool(self.cat.one(
+            """SELECT 1 FROM items WHERE title_key=? AND season IS ? AND episode=? AND status='cancelled'""",
             title["title_key"], season, episode))
 
     async def gap_fill(self, title_key: str) -> int:

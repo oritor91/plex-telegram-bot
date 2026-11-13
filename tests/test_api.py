@@ -118,3 +118,23 @@ async def test_titles_rename_moves_queued_jobs(scout):
     bad = await c.post("/titles-rename", json={"old_folder": "shows/../..", "new_folder": "x", "name": "x"}, headers=H)
     assert bad.status == 400
     await c.close()
+
+
+async def test_cancelled_episode_stays_cancelled(scout):
+    c = await client_for(scout)
+    H = {"Authorization": "Bearer tok"}
+    r = await (await c.post("/titles/fauda", json={"follow": True}, headers=H)).json()
+    assert r["queued"] == 2
+    jobs = await (await c.get("/jobs", headers=H)).json()
+    e2 = next(j for j in jobs if j["item"]["episode"] == 2)
+    await c.post(f"/jobs/{e2['id']}/cancel", headers=H)
+    # another channel posts the same episode, and follow runs again (as on every restart)
+    scout.cat.add_item({"channel_id": -1001, "msg_id": 50, "posted_at": 9, "file_name": "Fauda.S05E02.720p.mkv", "size": 5,
+                        "kind": "episode", "raw_title": "Fauda", "title_key": "fauda", "season": 5, "episode": 2})
+    assert await scout.gap_fill("fauda") == 0
+    jobs = await (await c.get("/jobs?active=1", headers=H)).json()
+    assert [j["item"]["episode"] for j in jobs] == [1]
+    # asking for it by hand still works
+    again = await (await c.post("/download", json={"item_id": e2["item_id"]}, headers=H)).json()
+    assert again["state"] == "queued"
+    await c.close()

@@ -198,8 +198,10 @@ class Downloader:
         self.cat.x("UPDATE jobs SET state=?, error=?, finished_at=? WHERE id=?", state, error, int(time.time()), job["id"])
         if state == "done":
             self.cat.x("UPDATE items SET status='downloaded' WHERE id=?", job["item_id"])
-        elif state in ("failed", "cancelled"):
+        elif state == "failed":
             self.cat.x("UPDATE items SET status='new' WHERE id=? AND status='queued'", job["item_id"])
+        elif state == "cancelled":  # "I don't want this one": follow/gap-fill must not bring it back
+            self.cat.x("UPDATE items SET status='cancelled' WHERE id=? AND status!='downloaded'", job["item_id"])
         self.publish("job", self.cat.one("SELECT * FROM jobs WHERE id=?", job["id"]))
 
     async def _run(self, job: dict):
