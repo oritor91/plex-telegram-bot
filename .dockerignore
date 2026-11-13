@@ -1,0 +1,7 @@
+.venv
+.git
+*.session*
+.env
+secrets.env
+*.db
+__pycache__

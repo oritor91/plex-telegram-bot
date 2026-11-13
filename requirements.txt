@@ -1,4 +1,5 @@
-python-telegram-bot >= 13.0
-pyrogram
-pydantic
-TgCrypto
+telethon>=1.40
+cryptg
+python-telegram-bot>=22
+aiohttp>=3.9
+rapidfuzz>=3
