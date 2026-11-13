@@ -99,3 +99,22 @@ async def test_search_respects_channel_flags(scout):
     assert {i["msg_id"] for i in got} == {9}
     assert (await (await c.get("/settings", headers=H)).json()) == {"global_search": False}
     await c.close()
+
+
+async def test_titles_rename_moves_queued_jobs(scout):
+    c = await client_for(scout)
+    H = {"Authorization": "Bearer tok"}
+    job = await (await c.post("/download", json={"item_id": 2}, headers=H)).json()
+    assert "/shows/Fauda/" in job["dest"]
+    r = await (await c.post("/titles-rename", json={"old_folder": "shows/Fauda", "new_folder": "shows/פאודה",
+                                                    "name": "פאודה"}, headers=H)).json()
+    assert r == {"titles": 1, "jobs": 1, "running": 0}
+    j = await (await c.get("/jobs", headers=H)).json()
+    assert j[0]["dest"].endswith("shows/פאודה/Season 05/פאודה - S05E02.mkv")
+    # a running download into the folder blocks the rename
+    scout.cat.x("UPDATE jobs SET state='running'")
+    r = await c.post("/titles-rename", json={"old_folder": "shows/פאודה", "new_folder": "shows/X", "name": "X"}, headers=H)
+    assert r.status == 409
+    bad = await c.post("/titles-rename", json={"old_folder": "shows/../..", "new_folder": "x", "name": "x"}, headers=H)
+    assert bad.status == 400
+    await c.close()

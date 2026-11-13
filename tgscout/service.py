@@ -358,8 +358,38 @@ def make_app(sc: Scout) -> web.Application:
         for f in ("follow", "kids"):
             if f in b:
                 cat.x(f"UPDATE titles SET {f}=? WHERE title_key=?", int(bool(b[f])), key)
+        if isinstance(b.get("name"), str) and b["name"].strip():
+            if cat.title(key)["folder"]:
+                raise ValueError("This title is in the library; rename it from its title sheet")
+            cat.x("UPDATE titles SET name=? WHERE title_key=?", b["name"].strip()[:120], key)
+            for j in cat.q("SELECT j.* FROM jobs j JOIN items i ON i.id=j.item_id WHERE i.title_key=? AND j.state IN ('queued','paused','failed')", key):
+                cat.x("UPDATE jobs SET dest=? WHERE id=?", str(destination(s, cat.title(key), cat.item(j["item_id"]))), j["id"])
         queued = await sc.gap_fill(key) if b.get("follow") else 0
         return J({**cat.title(key), "queued": queued})
+
+    @r.post("/titles-rename")
+    async def titles_rename(req):
+        """Home OS renamed a library folder: point the title (and queued downloads) at the new folder and name.
+        Refused while a download into that folder is running, since its file would land in the old folder."""
+        b = await req.json()
+        old_dir, new_dir, name = str(b["old_folder"]).strip("/"), str(b["new_folder"]).strip("/"), str(b["name"]).strip()
+        if not (old_dir and new_dir and name) or ".." in old_dir.split("/") + new_dir.split("/"):
+            raise ValueError("bad folders")
+        old_abs, new_abs = str(s.media_root / old_dir), str(s.media_root / new_dir)
+        running = [j for j in cat.q("SELECT * FROM jobs WHERE state='running'")
+                   if j["dest"] == old_abs or j["dest"].startswith(old_abs + "/")]
+        if b.get("check_only") or running:
+            return J({"running": len(running)}, status=409 if running and not b.get("check_only") else 200)
+        n_titles = cat.x("UPDATE titles SET name=?, folder=? WHERE folder=?", name, new_dir, old_dir)
+        n_jobs = 0
+        for j in cat.q("SELECT * FROM jobs WHERE state IN ('queued','paused','failed')"):
+            if j["dest"].startswith(old_abs + "/"):
+                item, title = cat.item(j["item_id"]), cat.title(cat.item(j["item_id"])["title_key"] or "")
+                dest = destination(s, title, item) if title else Path(new_abs + j["dest"][len(old_abs):])
+                cat.x("UPDATE jobs SET dest=? WHERE id=?", str(dest), j["id"]); n_jobs += 1
+        if sc.matcher:
+            sc.matcher._folders_at = 0  # re-list library folders on the next match
+        return J({"titles": n_titles, "jobs": n_jobs, "running": 0})
 
     @r.get("/unmatched")
     async def unmatched(_):
