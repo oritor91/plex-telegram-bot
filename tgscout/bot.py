@@ -1,0 +1,282 @@
+"""The Telegram bot: a thin, whitelisted remote for the scout.
+
+Send it a t.me link (one per line) or forward a video, and it shows what it understood
+with Download / Follow buttons. /new /search /follow /queue /shows /notify /poll.
+"""
+from __future__ import annotations
+
+import html
+import logging
+import re
+import time
+
+from telegram import BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, Update
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler,
+                          filters)
+
+log = logging.getLogger("tgscout.bot")
+LINK = re.compile(r"https?://(?:t\.me|telegram\.me)/(?:(?P<c>c)/)?(?P<chat>[\w\d]+)/(?:\d+/)?(?P<msg>\d+)")
+
+
+def _se(it: dict) -> str:
+    if it.get("episode") is None:
+        return str(it.get("year") or "")
+    s = f"S{(it.get('season') or 1):02}E{it['episode']:02}"
+    return s + (f"-E{it['episode_end']:02}" if it.get("episode_end") else "")
+
+
+def _name(it: dict) -> str:
+    return (it.get("title") or {}).get("name") or it.get("raw_title") or it.get("file_name") or "?"
+
+
+def _bar(done: int, total: int, width=12) -> str:
+    f = int(width * done / total) if total else 0
+    return "▓" * f + "░" * (width - f) + f" {100 * done // total if total else 0}%"
+
+
+def _card(it: dict) -> tuple[str, Kb]:
+    size = f"{(it.get('size') or 0) / 1e9:.2f} GB"
+    bits = [b for b in (it.get("quality"), size, "מתורגם" if it.get("subs_he") else None,
+                        "מדובב" if it.get("dubbed") else None) if b]
+    t = it.get("title")
+    where = (f"→ {html.escape(t['folder'])}" if t and t.get("folder") else "→ new in Plex") if t else "⚠️ not matched to a title"
+    text = f"<b>{html.escape(_name(it))}</b> {_se(it)}\n{' · '.join(bits)}\n{where}"
+    rows = []
+    if t:
+        rows.append([Btn("⬇️ Download", callback_data=f"dl:{it['id']}"),
+                     Btn("⭐ Unfollow" if t.get("follow") else "☆ Follow", callback_data=f"fo:{it['id']}")])
+    else:
+        rows.append([Btn("➕ New show", callback_data=f"mk:{it['id']}:show"),
+                     Btn("➕ New movie", callback_data=f"mk:{it['id']}:movie")])
+    if it.get("job"):
+        text += f"\nJob: {it['job']['state']}"
+    return text, Kb(rows)
+
+
+async def start_bot(sc) -> Application:
+    s, cat = sc.s, sc.cat
+    app = Application.builder().token(s.bot_token).build()
+    allowed = set(s.allowed_users)
+
+    def guard(fn):
+        async def inner(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+            uid = update.effective_user.id if update.effective_user else None
+            if uid not in allowed:
+                log.warning("refused user %s", uid)
+                if update.effective_message and update.effective_chat and update.effective_chat.type == "private":
+                    await update.effective_message.reply_text(f"Not allowed. Your id is {uid}.")
+                return
+            try:
+                await fn(update, ctx)
+            except Exception as e:  # noqa: BLE001
+                log.exception("bot handler failed")
+                await update.effective_message.reply_text(f"Something went wrong: {str(e)[:200]}")
+        return inner
+
+    async def send_cards(update: Update, items: list[dict], empty="Nothing found."):
+        if not items:
+            return await update.effective_message.reply_text(empty)
+        for it in items[:10]:
+            text, kb = _card(it)
+            await update.effective_message.reply_text(text, parse_mode="HTML", reply_markup=kb)
+
+    async def resolve_links(text: str) -> list[dict]:
+        out = []
+        for m in LINK.finditer(text):
+            chat = int("-100" + m["chat"]) if m["c"] else m["chat"]
+            msg = await sc.client.get_messages(chat, ids=int(m["msg"]))
+            if not msg:
+                continue
+            from telethon.utils import get_peer_id
+            cid = get_peer_id(msg.peer_id)
+            if not cat.one("SELECT 1 FROM channels WHERE id=?", cid):
+                ent = await sc.client.get_entity(msg.peer_id)
+                cat.upsert_channel(cid, f"@{ent.username}" if getattr(ent, "username", None) else str(cid), getattr(ent, "title", ""))
+                cat.x("UPDATE channels SET enabled=0 WHERE id=? AND last_msg_id=0", cid)
+            if it := await sc.ingest(msg, cid, auto=False):
+                out.append(sc.view_item(it))
+        return out
+
+    @guard
+    async def on_text(update: Update, ctx):
+        items = await resolve_links(update.message.text or "")
+        if not items:
+            return await update.message.reply_text("Send me t.me links (one per line), forward a video, or try /new.")
+        await send_cards(update, items)
+
+    @guard
+    async def on_forward(update: Update, ctx):
+        """A forwarded video: find the original post through the user account."""
+        origin = update.message.forward_origin
+        items = []
+        if origin and getattr(origin, "chat", None) and getattr(origin, "message_id", None):
+            cid = origin.chat.id
+            msg = await sc.client.get_messages(cid, ids=origin.message_id)
+            if msg:
+                if not cat.one("SELECT 1 FROM channels WHERE id=?", cid):
+                    cat.upsert_channel(cid, f"@{origin.chat.username}" if origin.chat.username else str(cid), origin.chat.title or "")
+                    cat.x("UPDATE channels SET enabled=0 WHERE id=? AND last_msg_id=0", cid)
+                if it := await sc.ingest(msg, cid, auto=False):
+                    items.append(sc.view_item(it))
+        if not items:  # hidden origin: the video also sits in my own chat with the bot
+            me_bot = await ctx.bot.get_me()
+            size = (update.message.video or update.message.document).file_size
+            async for m in sc.client.iter_messages(me_bot.username, limit=15):
+                if m.file and m.file.size == size:
+                    cid = (await sc.client.get_input_entity(me_bot.username)).user_id
+                    cat.upsert_channel(cid, f"@{me_bot.username}", "Forwarded to bot")
+                    cat.x("UPDATE channels SET enabled=0 WHERE id=?", cid)
+                    if it := await sc.ingest(m, cid, auto=False):
+                        items.append(sc.view_item(it))
+                    break
+        await send_cards(update, items, "I couldn't reach that video. Send the t.me link instead.")
+
+    @guard
+    async def cmd_new(update: Update, ctx):
+        groups = sc.fresh(int(ctx.args[0]) if ctx.args and ctx.args[0].isdigit() else 2)
+        if not groups:
+            return await update.message.reply_text("Nothing new in the watched channels.")
+        lines = []
+        for g in groups[:25]:
+            eps = sorted({_se(i) for i in g["items"] if "episode" in i and i.get("episode") is not None})
+            name = (g["title"] or {}).get("name") or g["raw_title"] or "?"
+            star = "⭐ " if g["title"] and g["title"]["follow"] else ""
+            lib = " 📚" if g["in_library"] else ""
+            lines.append(f"{star}<b>{html.escape(name)}</b>{lib} {', '.join(eps[:6])}{'…' if len(eps) > 6 else ''}")
+        await update.message.reply_text("\n".join(lines) + "\n\n/search &lt;name&gt; for buttons", parse_mode="HTML")
+
+    @guard
+    async def cmd_search(update: Update, ctx):
+        q = " ".join(ctx.args)
+        if not q:
+            return await update.message.reply_text("Usage: /search פאודה")
+        await update.message.reply_text(f"Searching Telegram for “{q}”…")
+        await send_cards(update, await sc.search(q))
+
+    @guard
+    async def cmd_follow(update: Update, ctx):
+        rows = cat.followed()
+        if not rows:
+            return await update.message.reply_text("Not following anything. Tap ☆ Follow on a card.")
+        await update.message.reply_text("Following:\n" + "\n".join(f"⭐ {r['name']}" for r in rows))
+
+    def queue_text():
+        jobs = cat.q("SELECT * FROM jobs WHERE state IN ('queued','running') OR finished_at>? ORDER BY id DESC LIMIT 12",
+                     int(time.time()) - 3600)
+        if not jobs:
+            return "Queue is empty."
+        icon = {"queued": "⏳", "running": "⬇️", "done": "✅", "failed": "❌", "cancelled": "✖️"}
+        out = []
+        for j in jobs:
+            it = sc.view_item(cat.item(j["item_id"]))
+            line = f"{icon.get(j['state'], '•')} {html.escape(_name(it))} {_se(it)}"
+            if j["state"] == "running":
+                line += f"\n    {_bar(j['bytes'], j['total'])}"
+            if j["error"]:
+                line += f"\n    <i>{html.escape(j['error'][:80])}</i>"
+            out.append(line)
+        return "\n".join(out)
+
+    @guard
+    async def cmd_queue(update: Update, ctx):
+        await update.message.reply_text(queue_text(), parse_mode="HTML",
+                                        reply_markup=Kb([[Btn("🔄 Refresh", callback_data="q")]]))
+
+    @guard
+    async def cmd_shows(update: Update, ctx):
+        rows = cat.q("SELECT name, follow FROM titles WHERE kind='show' AND folder IS NOT NULL ORDER BY name")
+        await update.message.reply_text("\n".join(("⭐ " if r["follow"] else "• ") + r["name"] for r in rows) or "No shows yet")
+
+    @guard
+    async def cmd_notify(update: Update, ctx):
+        text = " ".join(ctx.args)
+        if not text or not s.announce_chat:
+            return await update.message.reply_text("Usage: /notify <message>")
+        await ctx.bot.send_message(s.announce_chat, text)
+        await update.message.reply_text("Sent.")
+
+    @guard
+    async def cmd_poll(update: Update, ctx):
+        q = " ".join(ctx.args)
+        if not q or not s.announce_chat:
+            return await update.message.reply_text("Usage: /poll <question>")
+        await ctx.bot.send_poll(s.announce_chat, q, ["כן", "לא"], is_anonymous=True)
+
+    @guard
+    async def on_button(update: Update, ctx):
+        qy = update.callback_query
+        data = qy.data or ""
+        if data == "q":
+            await qy.answer()
+            try:
+                await qy.edit_message_text(queue_text(), parse_mode="HTML", reply_markup=qy.message.reply_markup)
+            except Exception:  # noqa: BLE001  (message not modified)
+                pass
+            return
+        kind, _, rest = data.partition(":")
+        item_id = int(rest.split(":")[0])
+        item = cat.item(item_id)
+        if not item:
+            return await qy.answer("That post is gone", show_alert=True)
+        if kind == "mk":
+            from .parse import title_key
+            tkind = rest.split(":")[1]
+            name = item["raw_title"] or (item["file_name"] or "Unknown").rsplit(".", 1)[0]
+            key = title_key(name)
+            cat.upsert_title({"title_key": key, "kind": tkind, "name": name, "year": item["year"]})
+            cat.put_alias(title_key(item["raw_title"] or name), key)
+            cat.x("UPDATE items SET title_key=?, kind=? WHERE id=? OR (title_key IS NULL AND raw_title=?)",
+                  key, "episode" if tkind == "show" else "movie", item_id, item["raw_title"])
+            await qy.answer(f"Created {name}")
+        elif kind == "dl":
+            job = sc.dl.enqueue(item_id, cat.title(item["title_key"]), "manual", f"tg:{update.effective_user.id}")
+            await qy.answer("Queued ⬇️" if job["state"] == "queued" else f"Already {job['state']}")
+        elif kind == "fo":
+            t = cat.title(item["title_key"])
+            cat.x("UPDATE titles SET follow=? WHERE title_key=?", 0 if t["follow"] else 1, t["title_key"])
+            n = await sc.gap_fill(t["title_key"]) if not t["follow"] else 0
+            await qy.answer(("Unfollowed " if t["follow"] else "Following ") + t["name"] + (f" — {n} episodes queued" if n else ""))
+        text, kb = _card(sc.view_item(cat.item(item_id)))
+        try:
+            await qy.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def on_event(kind: str, data: dict):
+        if kind == "done" and s.announce_chat:
+            name = data.get("title") or "New content"
+            text = (f"📺 {name} S{(data.get('season') or 1):02}E{data['episode']:02} is in Plex"
+                    if data.get("episode") is not None else f"🎥 {name} is in Plex")
+            app.create_task(app.bot.send_message(s.announce_chat, text))
+        elif kind == "job" and data.get("state") == "failed" and allowed:
+            it = cat.item(data["item_id"]) or {}
+            app.create_task(app.bot.send_message(next(iter(allowed)),
+                                                 f"❌ Download failed: {it.get('raw_title') or it.get('file_name')}\n{data.get('error') or ''}"))
+
+    app.add_handler(CommandHandler("new", cmd_new))
+    app.add_handler(CommandHandler("search", cmd_search))
+    app.add_handler(CommandHandler("follow", cmd_follow))
+    app.add_handler(CommandHandler("queue", cmd_queue))
+    app.add_handler(CommandHandler("shows", cmd_shows))
+    app.add_handler(CommandHandler("notify", cmd_notify))
+    app.add_handler(CommandHandler("poll", cmd_poll))
+    app.add_handler(CommandHandler(["start", "help"], on_text))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.FORWARDED & (filters.VIDEO | filters.Document.ALL), on_forward))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    sc.hub.listeners.append(on_event)
+
+    await app.initialize()
+    await app.bot.set_my_commands([
+        BotCommand("new", "What's new in the watched channels"),
+        BotCommand("search", "Search Telegram for a show or movie"),
+        BotCommand("queue", "Downloads in progress"),
+        BotCommand("follow", "Shows that download automatically"),
+        BotCommand("shows", "Shows in the library"),
+        BotCommand("notify", "Post a message to the channel"),
+        BotCommand("poll", "Post a yes/no poll to the channel"),
+    ])
+    await app.start()
+    await app.updater.start_polling(drop_pending_updates=True)
+    log.info("bot is up")
+    return app

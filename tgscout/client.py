@@ -7,7 +7,7 @@ from telethon import TelegramClient
 from telethon.tl.custom import Message
 
 from .config import Settings
-from .parse import VIDEO_EXT, parse, title_key
+from .parse import VIDEO_EXT, Parsed, parse, title_key
 
 _SPLIT = re.compile(r"\.\d{3}$")
 

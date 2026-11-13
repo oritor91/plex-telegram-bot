@@ -1,21 +1,9 @@
-# Use the official Python base image
-FROM python:3.10-slim
-
-# Set the working directory
+# Optional: the service normally runs natively (deploy/local.movieserver.tgscout.plist).
+# Secrets and the session are mounted at runtime, never baked in:
+#   docker run -v "$HOME/Library/Application Support/tgscout:/config" -e TGSCOUT_HOME=/config -v /Volumes/Media/plex:/Volumes/Media/plex ...
+FROM python:3.12-slim
 WORKDIR /app
-
-# Copy the requirements file into the container
 COPY requirements.txt .
-
-RUN apt-get update; \ 
-    apt-get install -y gcc vim
-
-# Install the required packages
-RUN pip install --upgrade pip;\
-    pip install --no-cache-dir -r requirements.txt
-
-# Copy the rest of the application code into the container
-COPY . .
-
-# Command to run the bot
-CMD ["python", "-m", "telegram_media_bot.bot"]
+RUN pip install --no-cache-dir -r requirements.txt
+COPY tgscout ./tgscout
+CMD ["python", "-m", "tgscout", "run"]

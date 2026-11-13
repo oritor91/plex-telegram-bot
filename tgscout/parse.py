@@ -107,6 +107,7 @@ def _split_ext(name: str) -> tuple[str, str | None, int | None]:
 def _parse_one(text: str) -> tuple[Parsed, int]:
     """Parse one string. Returns the result and the index where the title ends."""
     p = Parsed()
+    text = re.sub(r"[._]", " ", text)  # Fauda_s05e01 / Fauda.S05E01: make word boundaries work
     cut = len(text)
 
     for rx in _SXE:

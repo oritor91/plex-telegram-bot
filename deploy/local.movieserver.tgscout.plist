@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Telegram Scout, native (replaces the telegram-bot container). Rollback: unload this, docker compose up telegram-bot in ~/movie_server. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.movieserver.tgscout</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/oritor/Projects/plex-telegram-bot/.venv/bin/python</string>
+    <string>-m</string><string>tgscout</string><string>run</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/oritor/Projects/plex-telegram-bot</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>EnvironmentVariables</key><dict><key>TZ</key><string>Asia/Jerusalem</string><key>PYTHONUNBUFFERED</key><string>1</string></dict>
+  <key>StandardOutPath</key><string>/Users/oritor/Library/Logs/tgscout.log</string>
+  <key>StandardErrorPath</key><string>/Users/oritor/Library/Logs/tgscout.log</string>
+</dict>
+</plist>
