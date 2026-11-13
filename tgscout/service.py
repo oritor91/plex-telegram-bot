@@ -84,6 +84,9 @@ class Scout:
     async def follow_check(self, item: dict, title: dict) -> dict | None:
         if title["kind"] != "show" or item["episode"] is None or item["dubbed"] and not title["kids"]:
             return None
+        only = self.cat.seasons_of(title)
+        if only and (item["season"] or 1) not in only:
+            return None  # following other seasons of this show
         if self.already_have(title, item["season"], item["episode"]) or self.was_cancelled(title, item["season"], item["episode"]):
             return None
         try:
@@ -223,7 +226,7 @@ class Scout:
                 "caption": (item.get("caption") or "")[:300],
                 "channel": ch.get("title"), "link": self._link(ch.get("ref"), item),
                 "title": title and {k: title[k] for k in ("title_key", "name", "name_alt", "kind", "year", "poster",
-                                                          "folder", "follow", "kids", "tmdb_id")},
+                                                          "folder", "follow", "follow_seasons", "kids", "tmdb_id")},
                 "job": job}
 
     @staticmethod
@@ -365,13 +368,16 @@ def make_app(sc: Scout) -> web.Application:
         for f in ("follow", "kids"):
             if f in b:
                 cat.x(f"UPDATE titles SET {f}=? WHERE title_key=?", int(bool(b[f])), key)
+        if "seasons" in b:  # null/[] = all seasons, [3] or [2, 3] = only those
+            seasons = sorted({int(x) for x in (b["seasons"] or []) if str(x).isdigit() and 0 <= int(x) < 100})
+            cat.x("UPDATE titles SET follow_seasons=? WHERE title_key=?", ",".join(map(str, seasons)) or None, key)
         if isinstance(b.get("name"), str) and b["name"].strip():
             if cat.title(key)["folder"]:
                 raise ValueError("This title is in the library; rename it from its title sheet")
             cat.x("UPDATE titles SET name=? WHERE title_key=?", b["name"].strip()[:120], key)
             for j in cat.q("SELECT j.* FROM jobs j JOIN items i ON i.id=j.item_id WHERE i.title_key=? AND j.state IN ('queued','paused','failed')", key):
                 cat.x("UPDATE jobs SET dest=? WHERE id=?", str(destination(s, cat.title(key), cat.item(j["item_id"]))), j["id"])
-        queued = await sc.gap_fill(key) if b.get("follow") else 0
+        queued = await sc.gap_fill(key) if cat.title(key)["follow"] and ("follow" in b or "seasons" in b) else 0
         return J({**cat.title(key), "queued": queued})
 
     @r.post("/titles-rename")

@@ -138,3 +138,21 @@ async def test_cancelled_episode_stays_cancelled(scout):
     again = await (await c.post("/download", json={"item_id": e2["item_id"]}, headers=H)).json()
     assert again["state"] == "queued"
     await c.close()
+
+
+async def test_follow_specific_seasons(scout):
+    c = await client_for(scout)
+    H = {"Authorization": "Bearer tok"}
+    add = lambda mid, s, e: scout.cat.add_item({"channel_id": -1001, "msg_id": mid, "posted_at": 5, "file_name": f"Fauda.S0{s}E0{e}.mkv",
+                                                "size": 5, "kind": "episode", "raw_title": "Fauda", "title_key": "fauda", "season": s, "episode": e})
+    add(30, 4, 1); add(31, 4, 2)  # an older season is posted too
+    r = await (await c.post("/titles/fauda", json={"follow": True, "seasons": [5]}, headers=H)).json()
+    assert r["follow"] == 1 and r["follow_seasons"] == "5" and r["queued"] == 2  # S05E01, S05E02 only
+    # a new post of the unfollowed season is ignored, the followed season is queued
+    sc, t = scout, scout.cat.title("fauda")
+    assert await sc.follow_check(sc.cat.item(add(32, 4, 3)), t) is None
+    assert (await sc.follow_check(sc.cat.item(add(33, 5, 3)), t))["state"] == "queued"
+    # back to all seasons: season 4 fills in
+    r = await (await c.post("/titles/fauda", json={"seasons": None}, headers=H)).json()
+    assert r["follow_seasons"] is None and r["queued"] == 3
+    await c.close()

@@ -59,6 +59,9 @@ class Catalog:
             self.db.execute("ALTER TABLE channels ADD COLUMN search INTEGER NOT NULL DEFAULT 0")
             self.db.execute("UPDATE channels SET search=1 WHERE enabled=1")
         self.db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        if "follow_seasons" not in {r["name"] for r in self.db.execute("PRAGMA table_info(titles)")}:
+            # NULL = every season; "3" or "2,3" = only those seasons download by themselves
+            self.db.execute("ALTER TABLE titles ADD COLUMN follow_seasons TEXT")
 
     def setting(self, key: str, default: str) -> str:
         r = self.one("SELECT value FROM settings WHERE key=?", key)
@@ -119,6 +122,11 @@ class Catalog:
         upd = ",".join(f"{c}=COALESCE(excluded.{c}, {c})" for c in t if c not in ("title_key", "follow", "kids"))
         self.x(f"INSERT INTO titles ({cols}) VALUES ({','.join('?' * len(t))}) "
                f"ON CONFLICT(title_key) DO UPDATE SET {upd or 'title_key=title_key'}", *t.values())
+
+    @staticmethod
+    def seasons_of(title: dict | None) -> set[int] | None:
+        raw = (title or {}).get("follow_seasons")
+        return {int(x) for x in raw.split(",") if x.strip().isdigit()} or None if raw else None
 
     def followed(self) -> list[dict]:
         return self.q("SELECT * FROM titles WHERE follow=1 ORDER BY name")

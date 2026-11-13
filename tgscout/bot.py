@@ -39,12 +39,16 @@ def _card(it: dict) -> tuple[str, Kb]:
     bits = [b for b in (it.get("quality"), size, "מתורגם" if it.get("subs_he") else None,
                         "מדובב" if it.get("dubbed") else None) if b]
     t = it.get("title")
+    if t and t.get("follow") and t.get("follow_seasons"):
+        bits.append("following S" + ", S".join(f"{int(x):02}" for x in t["follow_seasons"].split(",")))
     where = (f"→ {html.escape(t['folder'])}" if t and t.get("folder") else "→ new in Plex") if t else "⚠️ not matched to a title"
     text = f"<b>{html.escape(_name(it))}</b> {_se(it)}\n{' · '.join(bits)}\n{where}"
     rows = []
     if t:
         rows.append([Btn("⬇️ Download", callback_data=f"dl:{it['id']}"),
                      Btn("⭐ Unfollow" if t.get("follow") else "☆ Follow", callback_data=f"fo:{it['id']}")])
+        if t.get("kind") == "show" and it.get("season") is not None and not t.get("follow"):
+            rows.append([Btn(f"☆ Follow S{it['season']:02} only", callback_data=f"fs:{it['id']}")])
     else:
         rows.append([Btn("➕ New show", callback_data=f"mk:{it['id']}:show"),
                      Btn("➕ New movie", callback_data=f"mk:{it['id']}:movie")])
@@ -331,9 +335,15 @@ async def start_bot(sc) -> Application:
         elif kind == "dl":
             job = sc.dl.enqueue(item_id, cat.title(item["title_key"]), "manual", f"tg:{update.effective_user.id}")
             await qy.answer("Queued ⬇️" if job["state"] == "queued" else f"Already {job['state']}")
+        elif kind == "fs":
+            t = cat.title(item["title_key"])
+            season = item["season"] or 1
+            cat.x("UPDATE titles SET follow=1, follow_seasons=? WHERE title_key=?", str(season), t["title_key"])
+            n = await sc.gap_fill(t["title_key"])
+            await qy.answer(f"Following {t['name']} season {season}" + (f" — {n} episodes queued" if n else ""))
         elif kind == "fo":
             t = cat.title(item["title_key"])
-            cat.x("UPDATE titles SET follow=? WHERE title_key=?", 0 if t["follow"] else 1, t["title_key"])
+            cat.x("UPDATE titles SET follow=?, follow_seasons=NULL WHERE title_key=?", 0 if t["follow"] else 1, t["title_key"])
             n = await sc.gap_fill(t["title_key"]) if not t["follow"] else 0
             await qy.answer(("Unfollowed " if t["follow"] else "Following ") + t["name"] + (f" — {n} episodes queued" if n else ""))
         text, kb = _card(sc.view_item(cat.item(item_id)))
