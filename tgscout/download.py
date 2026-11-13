@@ -55,8 +55,12 @@ def destination(s: Settings, title: dict, item: dict) -> Path:
     if title.get("folder"):
         base = s.media_root / title["folder"]
     else:
-        base = s.lib_dir("episode" if title["kind"] == "show" else "movie", bool(title.get("kids"))) / (
-            f"{name} ({year})" if year and title["kind"] == "movie" else name)
+        # A new folder: "<Name> (<Year>) {tmdb-<id>}". The tag makes Plex match this exact title; without it Plex
+        # guessed from the name and matched the Israeli "The Chef" to a 1993 British comedy.
+        folder = f"{name} ({year})" if year else name
+        if title.get("tmdb_id"):
+            folder += f" {{tmdb-{int(title['tmdb_id'])}}}"
+        base = s.lib_dir("episode" if title["kind"] == "show" else "movie", bool(title.get("kids"))) / folder
     # Never leave the library, whatever the catalog says.
     root = s.media_root.resolve()
     base = base.resolve()

@@ -53,3 +53,8 @@ def test_alias_remembered(lib):
     run(m, "Fauda.S05E01.mkv")
     cat.put_alias("פאודה", "fauda")
     assert run(m, "פאודה עונה 5 פרק 2.mp4")["name"] == "Fauda"
+
+
+def test_folder_key_ignores_plex_id_tag():
+    assert folder_name_key("The Chef (2020) {tmdb-112646}") == ("chef", 2020)
+    assert folder_name_key("Fauda [tvdb-291866]") == ("fauda", None)

@@ -22,9 +22,12 @@ from .parse import Parsed, title_key
 log = logging.getLogger("tgscout.match")
 FUZZY_MIN = 88
 _FOLDER_YEAR = re.compile(r"[ ._]*\((\d{4})\)\s*$")
+# Plex reads an id in the folder name ("The Chef (2020) {tmdb-112646}") and matches exactly that title.
+FOLDER_TAG = re.compile(r"\s*[{\[](?:tmdb|tvdb|imdb)-[\w]+[}\]]", re.I)
 
 
 def folder_name_key(folder: str) -> tuple[str, int | None]:
+    folder = FOLDER_TAG.sub("", folder).strip()
     m = _FOLDER_YEAR.search(folder)
     year = int(m.group(1)) if m else None
     base = folder[: m.start()] if m else folder
@@ -56,7 +59,7 @@ class Matcher:
                         k, y = folder_name_key(n)
                         if k:
                             out.setdefault(k, {"folder": str((d / n).relative_to(self.s.media_root)),
-                                               "name": _FOLDER_YEAR.sub("", n).replace("_", " ").strip(),
+                                               "name": _FOLDER_YEAR.sub("", FOLDER_TAG.sub("", n).strip()).replace("_", " ").strip(),
                                                "kind": "show" if kind == "episode" else "movie",
                                                "kids": kids, "year": y})
             return out

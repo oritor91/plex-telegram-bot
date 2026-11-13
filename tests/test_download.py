@@ -134,3 +134,12 @@ def test_pause_resume_cancel(tmp_path):
     resumed = [o for i, o in offsets if i == iid]
     assert resumed[0] == 0 and resumed[-1] > 0  # second stream started where the first stopped
     assert done and done[0].read_bytes() == data
+
+
+def test_new_folder_carries_tmdb_tag(tmp_path):
+    s = settings(tmp_path)
+    t = {"name": "The Chef", "kind": "show", "year": 2020, "tmdb_id": 112646}
+    d = destination(s, t, {"file_name": "x.mp4", "season": 3, "episode": 2})
+    assert d == tmp_path / "shows/The Chef (2020) {tmdb-112646}/Season 03/The Chef - S03E02.mp4"
+    m = destination(s, {"name": "Oppenheimer", "kind": "movie", "year": 2023, "tmdb_id": 872585}, {"file_name": "o.mkv"})
+    assert m.parent.name == "Oppenheimer (2023) {tmdb-872585}" and m.name == "Oppenheimer (2023).mkv"

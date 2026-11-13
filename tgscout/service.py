@@ -255,6 +255,15 @@ class Scout:
     async def _on_done(self, job: dict, dest: Path):
         item = self.cat.item(job["item_id"])
         title = self.cat.title(item["title_key"]) if item["title_key"] else None
+        if title and not title["folder"]:
+            # Remember the folder this title now lives in, so later episodes land in it whatever naming changes.
+            top = dest.parent.parent if item["kind"] == "episode" else dest.parent
+            try:
+                self.cat.x("UPDATE titles SET folder=? WHERE title_key=? AND folder IS NULL",
+                           str(top.relative_to(self.s.media_root)), title["title_key"])
+                title = self.cat.title(title["title_key"])
+            except ValueError:
+                pass
         self.hub.publish("done", {"job": job["id"], "dest": str(dest), "title": title and title["name"],
                                   "season": item["season"], "episode": item["episode"], "kind": item["kind"],
                                   "library_dir": str(dest.parent.parent if item["kind"] == "episode" else dest.parent)})

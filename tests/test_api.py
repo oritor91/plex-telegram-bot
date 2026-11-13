@@ -156,3 +156,12 @@ async def test_follow_specific_seasons(scout):
     r = await (await c.post("/titles/fauda", json={"seasons": None}, headers=H)).json()
     assert r["follow_seasons"] is None and r["queued"] == 3
     await c.close()
+
+
+async def test_done_download_remembers_new_folder(scout):
+    scout.cat.upsert_title({"title_key": "chef", "kind": "show", "name": "The Chef", "year": 2020, "tmdb_id": 112646})
+    iid = scout.cat.add_item({"channel_id": -1001, "msg_id": 70, "posted_at": 1, "file_name": "x.mp4", "size": 1,
+                              "kind": "episode", "raw_title": "הטבח", "title_key": "chef", "season": 3, "episode": 1})
+    dest = scout.s.media_root / "shows/The Chef (2020) {tmdb-112646}/Season 03/The Chef - S03E01.mp4"
+    await scout._on_done({"id": 1, "item_id": iid}, dest)
+    assert scout.cat.title("chef")["folder"] == "shows/The Chef (2020) {tmdb-112646}"
