@@ -298,7 +298,7 @@ async def start_bot(sc) -> Application:
             if kind == "ch":
                 cid = int(rest)
                 on = cat.one("SELECT enabled FROM channels WHERE id=?", cid)["enabled"]
-                cat.x("UPDATE channels SET enabled=? WHERE id=?", 0 if on else 1, cid)
+                cat.x("UPDATE channels SET enabled=?" + ("" if on else ", search=1") + " WHERE id=?", 0 if on else 1, cid)
                 (sc.watched.discard if on else sc.watched.add)(cid)
                 await qy.answer("Paused" if on else "Watching again")
                 text, kb = channels_view()

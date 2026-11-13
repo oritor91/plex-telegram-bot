@@ -447,7 +447,8 @@ def make_app(sc: Scout) -> web.Application:
     async def set_channel(req):
         cid, b = int(req.match_info["id"]), await req.json()
         if "enabled" in b:
-            cat.x("UPDATE channels SET enabled=? WHERE id=?", int(bool(b["enabled"])), cid)
+            # watching a channel implies searching it; switching Watch off leaves Search as it was
+            cat.x("UPDATE channels SET enabled=?" + (", search=1" if b["enabled"] else "") + " WHERE id=?", int(bool(b["enabled"])), cid)
             (sc.watched.add if b["enabled"] else sc.watched.discard)(cid)
         if "search" in b:
             cat.x("UPDATE channels SET search=? WHERE id=?", int(bool(b["search"])), cid)
