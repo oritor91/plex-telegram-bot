@@ -79,6 +79,7 @@ _HEB_NOISE_WORDS = re.compile(r"\b(?:לצפייה|ישירה|באיכות|גבו
 
 
 def _strip_emoji(s: str) -> str:
+    s = s.replace("\u20e3", "").replace("\ufe0f", "")  # keycap digits: 2⃣ -> 2
     return "".join(ch for ch in s if unicodedata.category(ch)[0] not in ("S", "C") or ch in "\n\t")
 
 

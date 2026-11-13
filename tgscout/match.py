@@ -73,30 +73,53 @@ class Matcher:
         hit = process.extractOne(key, list(cands), scorer=fuzz.token_sort_ratio, score_cutoff=FUZZY_MIN)
         return cands[hit[0]] if hit else None
 
+    async def _tmdb_get(self, path: str, params: dict) -> dict:
+        async with self.http.get("https://api.themoviedb.org/3" + path, params=params,
+                                 headers={"Authorization": f"Bearer {self.s.tmdb_token}"},
+                                 timeout=aiohttp.ClientTimeout(total=10)) as r:
+            return await r.json()
+
     async def _tmdb(self, raw: str, kind: str, year: int | None) -> dict | None:
+        """Search TMDB in Hebrew and English. Channels post foreign titles under their Hebrew release
+        names (מקמאפיה = McMafia), which only the he-IL search sees. Accept a result only when the post
+        title really is that title in some language; prefer one whose year matches."""
         if not (self.http and self.s.tmdb_token):
             return None
-        url = "https://api.themoviedb.org/3/search/" + ("tv" if kind == "show" else "movie")
-        params = {"query": raw, "language": "en-US"}
-        if year:
-            params["year" if kind == "movie" else "first_air_date_year"] = str(year)
-        try:
-            async with self.http.get(url, params=params, headers={"Authorization": f"Bearer {self.s.tmdb_token}"},
-                                     timeout=aiohttp.ClientTimeout(total=10)) as r:
-                res = (await r.json()).get("results", [])
-        except Exception as e:  # noqa: BLE001
-            log.info("tmdb lookup failed for %r: %s", raw, e)
-            return None
+        path = "/search/" + ("tv" if kind == "show" else "movie")
         rk = title_key(raw)
-        for x in res[:5]:
-            name, orig = x.get("name") or x.get("title") or "", x.get("original_name") or x.get("original_title") or ""
-            # Only accept when the post title really is this title, in either language.
-            if max(fuzz.token_sort_ratio(rk, title_key(name)), fuzz.token_sort_ratio(rk, title_key(orig))) >= FUZZY_MIN:
+        best = None
+        for lang in ("he-IL", "en-US"):
+            params = {"query": raw, "language": lang}
+            try:
+                res = (await self._tmdb_get(path, params)).get("results", [])
+            except Exception as e:  # noqa: BLE001
+                log.info("tmdb lookup failed for %r: %s", raw, e)
+                return None
+            for x in res[:8]:
+                names = [x.get("name") or x.get("title") or "", x.get("original_name") or x.get("original_title") or ""]
+                score = max(fuzz.token_sort_ratio(rk, title_key(n)) for n in names if n) if any(names) else 0
+                if score < FUZZY_MIN:
+                    continue
                 date = x.get("first_air_date") or x.get("release_date") or ""
-                return {"name": name, "name_alt": orig if orig != name else None, "tmdb_id": x["id"],
-                        "year": int(date[:4]) if date[:4].isdigit() else None,
-                        "poster": f"https://image.tmdb.org/t/p/w342{x['poster_path']}" if x.get("poster_path") else None}
-        return None
+                y = int(date[:4]) if date[:4].isdigit() else None
+                rank = (score >= 99) + (2 if year and y == year else 0) - (3 if year and y and abs(y - year) > 1 else 0)
+                if best is None or rank > best[0]:
+                    best = (rank, x, y)
+            if best and best[0] >= 1:
+                break
+        if not best or best[0] < 0:
+            return None
+        _, x, y = best
+        try:  # the English name for the folder
+            en = await self._tmdb_get(("/tv/" if kind == "show" else "/movie/") + str(x["id"]), {"language": "en-US"})
+        except Exception:  # noqa: BLE001
+            en = {}
+        name = en.get("name") or en.get("title") or x.get("original_name") or x.get("original_title")
+        orig = x.get("original_name") or x.get("original_title") or ""
+        alt = raw if title_key(raw) != title_key(name) else (orig if orig != name else None)
+        poster = en.get("poster_path") or x.get("poster_path")
+        return {"name": name, "name_alt": alt, "tmdb_id": x["id"], "year": y,
+                "poster": f"https://image.tmdb.org/t/p/w342{poster}" if poster else None}
 
     async def resolve(self, p: Parsed) -> dict | None:
         """Returns the titles row (inserted/updated) or None when unmatched."""

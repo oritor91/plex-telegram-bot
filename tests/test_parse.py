@@ -27,6 +27,7 @@ CASES = [
     ("Bluey.S03E21.Hebrew.Dub.mp4", None, dict(title="Bluey", season=3, episode=21, dubbed=True)),
     ("מתוקה מדובב פרק 4.mp4", None, dict(title="מתוקה", episode=4, dubbed=True)),
     (None, "נוטוק עונה 2 פרק 1 🔥🔥", dict(title="נוטוק", season=2, episode=1)),
+    ("x.mp4", "הזרים 2⃣ (2018) 1080p", dict(title="הזרים 2", year=2018)),
 ]
 
 
