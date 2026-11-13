@@ -78,3 +78,59 @@ def test_download_resume_and_finish(tmp_path):
     assert done and done[0].read_bytes() == data
     assert cat.one("SELECT state FROM jobs")["state"] == "done"
     assert cat.item(iid)["status"] == "downloaded"
+
+
+def test_pause_resume_cancel(tmp_path):
+    s = settings(tmp_path)
+    cat = Catalog(":memory:")
+    data = bytes(range(256)) * (CHUNK * 6 // 256)
+    iid = cat.add_item({"channel_id": 1, "msg_id": 1, "posted_at": 0, "file_name": "f.mkv", "size": len(data),
+                        "kind": "episode", "season": 1, "episode": 1})
+    iid2 = cat.add_item({"channel_id": 1, "msg_id": 2, "posted_at": 0, "file_name": "g.mkv", "size": len(data),
+                         "kind": "episode", "season": 1, "episode": 2})
+    offsets, done = [], []
+
+    async def open_stream(item, offset):
+        offsets.append((item["id"], offset))
+        async def gen():
+            for i in range(offset, len(data), CHUNK):
+                await asyncio.sleep(0.1)
+                yield data[i:i + CHUNK]
+        return gen()
+
+    async def on_done(job, dest):
+        done.append(dest)
+
+    async def wait(pred, n=200):
+        for _ in range(n):
+            if pred():
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    async def main():
+        d = Downloader(s, cat, open_stream, lambda k, v: None, on_done)
+        d.s.concurrent = 1
+        d.start()
+        t = {"name": "Show", "kind": "show"}
+        j1 = d.enqueue(iid, t, "manual")
+        j2 = d.enqueue(iid2, t, "manual")
+        st = lambda j: cat.one("SELECT state FROM jobs WHERE id=?", j["id"])["state"]
+        assert await wait(lambda: st(j1) == "running" and cat.one("SELECT bytes FROM jobs WHERE id=?", j1["id"]) is not None)
+        await asyncio.sleep(0.1)
+        d.pause(j1["id"])
+        assert await wait(lambda: st(j1) == "paused")
+        assert (s.incoming / f"job-{j1['id']}.part").stat().st_size >= CHUNK  # kept
+        # job 2 starts once job 1 steps aside; cancel it while queued/running
+        await d.cancel(j2["id"])
+        assert await wait(lambda: st(j2) == "cancelled")
+        assert not (s.incoming / f"job-{j2['id']}.part").exists()
+        d.resume(j1["id"])
+        assert await wait(lambda: st(j1) == "done", 1000)
+        for task in d._tasks:
+            task.cancel()
+
+    asyncio.run(main())
+    resumed = [o for i, o in offsets if i == iid]
+    assert resumed[0] == 0 and resumed[-1] > 0  # second stream started where the first stopped
+    assert done and done[0].read_bytes() == data

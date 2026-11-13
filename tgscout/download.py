@@ -24,6 +24,10 @@ class DriveStuck(Exception):
     pass
 
 
+class _Pause(Exception):
+    """Stop a running job but keep its .part so it resumes from there."""
+
+
 async def guarded(fn, *args, timeout=30):
     """Run a blocking filesystem call off-thread with a timeout. A wedged /Volumes drive
     raises DriveStuck instead of freezing the service (lesson from the 2026-11-04 hang)."""
@@ -54,8 +58,9 @@ def destination(s: Settings, title: dict, item: dict) -> Path:
         base = s.lib_dir("episode" if title["kind"] == "show" else "movie", bool(title.get("kids"))) / (
             f"{name} ({year})" if year and title["kind"] == "movie" else name)
     # Never leave the library, whatever the catalog says.
-    base = base.resolve() if base.is_absolute() else base
-    if not str(base).startswith(str(s.media_root)):
+    root = s.media_root.resolve()
+    base = base.resolve()
+    if base != root and root not in base.parents:
         raise ValueError(f"refusing destination outside the library: {base}")
     pt = f" - pt{item['part']}" if item.get("part") and not SPLIT_RE.search(item.get("file_name") or "") else ""
     if title["kind"] == "show":
@@ -90,6 +95,7 @@ class Downloader:
         self.s, self.cat, self.open_stream, self.publish, self.on_done = s, cat, open_stream, publish, on_done
         self.wake = asyncio.Event()
         self.cancelled: set[int] = set()
+        self.pausing: set[int] = set()
         self.paused_reason: str | None = None
         self._tasks: list[asyncio.Task] = []
 
@@ -113,14 +119,56 @@ class Downloader:
         self.wake.set()
         return job
 
-    def cancel(self, jid: int):
-        self.cancelled.add(jid)
-        self.cat.x("UPDATE jobs SET state='cancelled', finished_at=? WHERE id=? AND state='queued'", int(time.time()), jid)
+    def _part(self, jid: int) -> Path:
+        return self.s.incoming / f"job-{jid}.part"
 
-    def retry(self, jid: int):
+    def _state(self, jid: int) -> str | None:
+        r = self.cat.one("SELECT state FROM jobs WHERE id=?", jid)
+        return r and r["state"]
+
+    async def cancel(self, jid: int):
+        """Stop and throw away what was downloaded. Works on queued, paused and running jobs."""
+        st = self._state(jid)
+        if st == "running":
+            self.cancelled.add(jid)  # the worker notices on its next chunk
+        elif st in ("queued", "paused"):
+            job = self.cat.one("SELECT * FROM jobs WHERE id=?", jid)
+            try:
+                await guarded(lambda: self._part(jid).unlink(missing_ok=True))
+            except DriveStuck:
+                pass
+            self._finish(job, "cancelled")
+
+    def pause(self, jid: int):
+        """Stop for now, keeping the partial file; resume() continues from it."""
+        st = self._state(jid)
+        if st == "running":
+            self.pausing.add(jid)
+        elif st == "queued":
+            self.cat.x("UPDATE jobs SET state='paused' WHERE id=? AND state='queued'", jid)
+            self.publish("job", self.cat.one("SELECT * FROM jobs WHERE id=?", jid))
+
+    def resume(self, jid: int):
         self.cancelled.discard(jid)
-        self.cat.x("UPDATE jobs SET state='queued', error=NULL WHERE id=? AND state IN ('failed','cancelled','paused')", jid)
+        self.pausing.discard(jid)
+        if self.cat.x("UPDATE jobs SET state='queued', error=NULL, finished_at=NULL WHERE id=? AND state IN ('failed','cancelled','paused')", jid):
+            self.cat.x("UPDATE items SET status='queued' WHERE id=(SELECT item_id FROM jobs WHERE id=?)", jid)
+            self.publish("job", self.cat.one("SELECT * FROM jobs WHERE id=?", jid))
         self.wake.set()
+
+    retry = resume
+
+    def pause_all(self) -> int:
+        n = 0
+        for j in self.cat.q("SELECT id FROM jobs WHERE state IN ('queued','running')"):
+            self.pause(j["id"]); n += 1
+        return n
+
+    def resume_all(self) -> int:
+        n = 0
+        for j in self.cat.q("SELECT id FROM jobs WHERE state='paused'"):
+            self.resume(j["id"]); n += 1
+        return n
 
     def _claim(self) -> dict | None:
         row = self.cat.one("SELECT * FROM jobs WHERE state='queued' ORDER BY id LIMIT 1")
@@ -175,6 +223,8 @@ class Downloader:
                 async for chunk in await self.open_stream(item, offset):
                     if job["id"] in self.cancelled:
                         raise asyncio.CancelledError
+                    if job["id"] in self.pausing:
+                        raise _Pause
                     await guarded(fh.write, chunk)
                     done += len(chunk)
                     if time.time() - last_pub > 1.5:
@@ -193,6 +243,10 @@ class Downloader:
             log.info("done: %s", dest)
             if self.on_done:
                 await self.on_done(job, dest)
+        except _Pause:
+            self.pausing.discard(job["id"])
+            self.cat.x("UPDATE jobs SET state='paused' WHERE id=?", job["id"])
+            self.publish("job", self.cat.one("SELECT * FROM jobs WHERE id=?", job["id"]))
         except asyncio.CancelledError:
             await guarded(lambda: part.unlink(missing_ok=True))
             self.cancelled.discard(job["id"])

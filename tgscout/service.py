@@ -134,15 +134,21 @@ class Scout:
         log.info("caught up on %s: %d media posts", ch["title"], n)
         return n
 
-    async def add_channel(self, ref: str) -> dict:
+    async def add_channel(self, ref: str, watch: bool = True) -> dict:
+        """watch=True: read its new posts (and follow-downloads) and search it. watch=False: search only."""
         ent = await self.client.get_entity(int(ref) if ref.lstrip("-").isdigit() else ref)
         cid = get_peer_id(ent)
         self.cat.upsert_channel(cid, ref, getattr(ent, "title", ref))
-        self.cat.x("UPDATE channels SET enabled=1 WHERE id=?", cid)
-        self.watched.add(cid)
+        self.cat.x("UPDATE channels SET search=1" + (", enabled=1" if watch else "") + " WHERE id=?", cid)
         ch = self.cat.one("SELECT * FROM channels WHERE id=?", cid)
-        asyncio.create_task(self.watch_channel(ch))
+        if watch:
+            self.watched.add(cid)
+            asyncio.create_task(self.watch_channel(ch))
         return ch
+
+    @property
+    def global_search(self) -> bool:
+        return self.cat.setting("global_search", "1") == "1"
 
     async def dialogs(self) -> list[dict]:
         """Channels and groups your account is in, marked watched or not, so they can be added with one tap."""
@@ -154,25 +160,34 @@ class Scout:
             uname = getattr(d.entity, "username", None)
             c = watched.get(d.id)
             out.append({"id": d.id, "title": d.name, "username": uname and f"@{uname}",
-                        "watched": bool(c and c["enabled"]), "unread": d.unread_count,
+                        "watched": bool(c and c["enabled"]), "searched": bool(c and c["search"]), "unread": d.unread_count,
                         "last": int(d.date.timestamp()) if d.date else None})
         return out
 
-    async def search(self, q: str, live: bool = True) -> list[dict]:
+    async def search(self, q: str, live: bool = True, only: set[int] | None = None) -> list[dict]:
+        """Catalog matches plus a live search of the channels marked Search (or just `only`), and of all of
+        Telegram when global search is on and no channel filter is given."""
         like = f"%{q}%"
-        rows = self.cat.q("""SELECT i.* FROM items i LEFT JOIN titles t ON t.title_key=i.title_key
+        searched = [c for c in self.cat.q("SELECT * FROM channels WHERE search=1") if only is None or c["id"] in only]
+        ids_ok = {c["id"] for c in searched}
+        use_global = only is None and self.global_search
+        rows = [r for r in self.cat.q("""SELECT i.* FROM items i LEFT JOIN titles t ON t.title_key=i.title_key
                              WHERE i.raw_title LIKE ? OR i.caption LIKE ? OR i.file_name LIKE ? OR t.name LIKE ? OR t.name_alt LIKE ?
-                             ORDER BY i.posted_at DESC LIMIT 60""", like, like, like, like, like)
+                             ORDER BY i.posted_at DESC LIMIT 200""", like, like, like, like, like)
+                if r["channel_id"] in ids_ok or use_global][:60]
         if live and q.strip():
             found = []
             try:
-                for ch in self.cat.channels():
-                    async for m in self.client.iter_messages(ch["id"], search=q, limit=15, filter=InputMessagesFilterVideo):
-                        found.append((m, ch["id"]))
+                for ch in searched:
+                    try:
+                        async for m in self.client.iter_messages(ch["id"], search=q, limit=15, filter=InputMessagesFilterVideo):
+                            found.append((m, ch["id"]))
+                    except Exception as e:  # noqa: BLE001  one bad channel shouldn't sink the search
+                        log.warning("search in %s failed: %s", ch["title"], e)
                 res = await self.client(SearchGlobalRequest(q=q, filter=InputMessagesFilterVideo(), min_date=None, max_date=None,
-                                                            offset_rate=0, offset_peer=InputPeerEmpty(), offset_id=0, limit=30))
-                chats = {get_peer_id(c): c for c in res.chats}
-                for m in res.messages:
+                                                            offset_rate=0, offset_peer=InputPeerEmpty(), offset_id=0, limit=30)) if use_global else None
+                chats = {get_peer_id(c): c for c in res.chats} if res else {}
+                for m in (res.messages if res else []):
                     cid = get_peer_id(m.peer_id)
                     if cid in chats and cid not in self.watched:
                         self.cat.upsert_channel(cid, getattr(chats[cid], "username", None) or str(cid), getattr(chats[cid], "title", ""))
@@ -327,7 +342,8 @@ def make_app(sc: Scout) -> web.Application:
 
     @r.get("/search")
     async def search(req):
-        return J(await sc.search(req.query.get("q", ""), req.query.get("live", "1") == "1"))
+        only = {int(x) for x in req.query.get("channels", "").split(",") if x.strip().lstrip("-").isdigit()} or None
+        return J(await sc.search(req.query.get("q", ""), req.query.get("live", "1") == "1", only))
 
     @r.get("/titles")
     async def titles(_):
@@ -385,11 +401,32 @@ def make_app(sc: Scout) -> web.Application:
                      " ORDER BY id DESC LIMIT 100")
         return J([{**j, "item": sc.view_item(cat.item(j["item_id"]))} for j in rows])
 
-    @r.post("/jobs/{id}/{action:cancel|retry}")
+    @r.post(r"/jobs/{id:\d+}/{action:cancel|retry|pause|resume}")
     async def job_action(req):
-        jid = int(req.match_info["id"])
-        (sc.dl.cancel if req.match_info["action"] == "cancel" else sc.dl.retry)(jid)
+        jid, a = int(req.match_info["id"]), req.match_info["action"]
+        if a == "cancel":
+            await sc.dl.cancel(jid)
+        elif a == "pause":
+            sc.dl.pause(jid)
+        else:
+            sc.dl.resume(jid)
         return J(cat.one("SELECT * FROM jobs WHERE id=?", jid))
+
+    @r.post("/jobs/{action:pause-all|resume-all}")
+    async def jobs_all(req):
+        n = sc.dl.pause_all() if req.match_info["action"] == "pause-all" else sc.dl.resume_all()
+        return J({"changed": n})
+
+    @r.get("/settings")
+    async def get_settings(_):
+        return J({"global_search": sc.global_search})
+
+    @r.post("/settings")
+    async def set_settings(req):
+        b = await req.json()
+        if "global_search" in b:
+            cat.put_setting("global_search", "1" if b["global_search"] else "0")
+        return J({"global_search": sc.global_search})
 
     @r.get("/dialogs")
     async def dialogs(_):
@@ -398,11 +435,13 @@ def make_app(sc: Scout) -> web.Application:
     @r.get("/channels")
     async def channels(_):
         return J(cat.q("""SELECT c.*, COUNT(i.id) items, MAX(i.posted_at) latest FROM channels c
-                          LEFT JOIN items i ON i.channel_id=c.id GROUP BY c.id ORDER BY c.enabled DESC, latest DESC"""))
+                          LEFT JOIN items i ON i.channel_id=c.id GROUP BY c.id
+                          ORDER BY c.enabled DESC, c.search DESC, latest DESC"""))
 
     @r.post("/channels")
     async def add_channel(req):
-        return J(await sc.add_channel((await req.json())["ref"]))
+        b = await req.json()
+        return J(await sc.add_channel(b["ref"], watch=b.get("watch", True) is not False))
 
     @r.post("/channels/{id}")
     async def set_channel(req):
@@ -410,6 +449,8 @@ def make_app(sc: Scout) -> web.Application:
         if "enabled" in b:
             cat.x("UPDATE channels SET enabled=? WHERE id=?", int(bool(b["enabled"])), cid)
             (sc.watched.add if b["enabled"] else sc.watched.discard)(cid)
+        if "search" in b:
+            cat.x("UPDATE channels SET search=? WHERE id=?", int(bool(b["search"])), cid)
         if b.get("backfill"):
             ch = cat.one("SELECT * FROM channels WHERE id=?", cid)
             asyncio.create_task(sc.watch_channel(ch, int(b["backfill"])))

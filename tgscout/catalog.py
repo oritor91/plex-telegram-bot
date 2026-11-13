@@ -54,6 +54,18 @@ class Catalog:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(channels)")}
+        if "search" not in cols:  # channels included when searching; watched ones are, to start with
+            self.db.execute("ALTER TABLE channels ADD COLUMN search INTEGER NOT NULL DEFAULT 0")
+            self.db.execute("UPDATE channels SET search=1 WHERE enabled=1")
+        self.db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+
+    def setting(self, key: str, default: str) -> str:
+        r = self.one("SELECT value FROM settings WHERE key=?", key)
+        return r["value"] if r else default
+
+    def put_setting(self, key: str, value: str) -> None:
+        self.x("INSERT OR REPLACE INTO settings VALUES (?,?)", key, value)
 
     def q(self, sql: str, *args) -> list[dict]:
         return [dict(r) for r in self.db.execute(sql, args).fetchall()]
@@ -63,8 +75,10 @@ class Catalog:
         return dict(r) if r else None
 
     def x(self, sql: str, *args) -> int:
+        """INSERT: the new row id. Anything else: rows changed. (lastrowid keeps the last INSERT's id after an
+        UPDATE, so `lastrowid or rowcount` made a job claim look failed whenever another job had been added since.)"""
         cur = self.db.execute(sql, args)
-        return cur.lastrowid or cur.rowcount
+        return cur.lastrowid if sql.lstrip().upper().startswith("INSERT") else cur.rowcount
 
     # --- channels
     def upsert_channel(self, cid: int, ref: str, title: str) -> None:

@@ -80,3 +80,22 @@ async def test_follow_gap_fill(scout):
     jobs = await (await c.get("/jobs", headers=H)).json()
     assert [j["item"]["episode"] for j in jobs] == [2]
     await c.close()
+
+
+async def test_search_respects_channel_flags(scout):
+    c = await client_for(scout)
+    H = {"Authorization": "Bearer tok"}
+    scout.cat.upsert_channel(-1002, "@other", "Other")
+    scout.cat.add_item({"channel_id": -1002, "msg_id": 9, "posted_at": 1, "file_name": "Fauda.S05E09.mkv", "size": 1,
+                        "kind": "episode", "raw_title": "Fauda", "title_key": "fauda", "season": 5, "episode": 9})
+    await c.post("/settings", json={"global_search": False}, headers=H)
+    await c.post("/channels/-1001", json={"search": True}, headers=H)
+    got = await (await c.get("/search?q=Fauda&live=0", headers=H)).json()
+    assert {i["msg_id"] for i in got} == {1, 2}  # @other isn't searched
+    await c.post("/channels/-1002", json={"search": True}, headers=H)
+    got = await (await c.get("/search?q=Fauda&live=0", headers=H)).json()
+    assert 9 in {i["msg_id"] for i in got}
+    got = await (await c.get("/search?q=Fauda&live=0&channels=-1002", headers=H)).json()
+    assert {i["msg_id"] for i in got} == {9}
+    assert (await (await c.get("/settings", headers=H)).json()) == {"global_search": False}
+    await c.close()

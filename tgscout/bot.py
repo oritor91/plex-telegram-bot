@@ -211,27 +211,42 @@ async def start_bot(sc) -> Application:
             return await update.message.reply_text("Not following anything. Tap ☆ Follow on a card.")
         await update.message.reply_text("Following:\n" + "\n".join(f"⭐ {r['name']}" for r in rows))
 
+    def queue_jobs():
+        return cat.q("""SELECT * FROM jobs WHERE state IN ('queued','running','paused') OR finished_at>?
+                        ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, id DESC
+                        LIMIT 12""", int(time.time()) - 3600)
+
     def queue_text():
-        jobs = cat.q("SELECT * FROM jobs WHERE state IN ('queued','running') OR finished_at>? ORDER BY id DESC LIMIT 12",
-                     int(time.time()) - 3600)
+        jobs = queue_jobs()
         if not jobs:
             return "Queue is empty."
-        icon = {"queued": "⏳", "running": "⬇️", "done": "✅", "failed": "❌", "cancelled": "✖️"}
+        icon = {"queued": "⏳", "running": "⬇️", "paused": "⏸", "done": "✅", "failed": "❌", "cancelled": "✖️"}
         out = []
-        for j in jobs:
+        for n, j in enumerate(jobs, 1):
             it = sc.view_item(cat.item(j["item_id"]))
-            line = f"{icon.get(j['state'], '•')} {html.escape(_name(it))} {_se(it)}"
-            if j["state"] == "running":
+            line = f"{n}. {icon.get(j['state'], '•')} {html.escape(_name(it))} {_se(it)}"
+            if j["state"] in ("running", "paused"):
                 line += f"\n    {_bar(j['bytes'], j['total'])}"
             if j["error"]:
                 line += f"\n    <i>{html.escape(j['error'][:80])}</i>"
             out.append(line)
         return "\n".join(out)
 
+    def queue_kb():
+        """One row per active job (pause/resume, cancel), then all-at-once and refresh."""
+        rows = []
+        for n, j in enumerate(queue_jobs(), 1):
+            if j["state"] in ("running", "queued"):
+                rows.append([Btn(f"{n}. ⏸ Pause", callback_data=f"jp:{j['id']}"), Btn(f"{n}. ✖ Cancel", callback_data=f"jc:{j['id']}")])
+            elif j["state"] in ("paused", "failed"):
+                rows.append([Btn(f"{n}. ▶ Resume", callback_data=f"jr:{j['id']}"), Btn(f"{n}. ✖ Cancel", callback_data=f"jc:{j['id']}")])
+        rows.append([Btn("⏸ Pause all", callback_data="ja:pause"), Btn("▶ Resume all", callback_data="ja:resume"),
+                     Btn("🔄", callback_data="q")])
+        return Kb(rows)
+
     @guard
     async def cmd_queue(update: Update, ctx):
-        await update.message.reply_text(queue_text(), parse_mode="HTML",
-                                        reply_markup=Kb([[Btn("🔄 Refresh", callback_data="q")]]))
+        await update.message.reply_text(queue_text(), parse_mode="HTML", reply_markup=queue_kb())
 
     @guard
     async def cmd_shows(update: Update, ctx):
@@ -257,10 +272,24 @@ async def start_bot(sc) -> Application:
     async def on_button(update: Update, ctx):
         qy = update.callback_query
         data = qy.data or ""
-        if data == "q":
-            await qy.answer()
+        if data == "q" or data[:3] in ("jp:", "jr:", "jc:", "ja:"):
+            kind, _, arg = data.partition(":")
+            if kind == "jp":
+                sc.dl.pause(int(arg)); await qy.answer("Pausing…")
+            elif kind == "jr":
+                sc.dl.resume(int(arg)); await qy.answer("Resumed")
+            elif kind == "jc":
+                await sc.dl.cancel(int(arg)); await qy.answer("Cancelled")
+            elif kind == "ja":
+                n = sc.dl.pause_all() if arg == "pause" else sc.dl.resume_all()
+                await qy.answer(f"{'Paused' if arg == 'pause' else 'Resumed'} {n}")
+            else:
+                await qy.answer()
+            if kind in ("jp", "jc", "ja"):
+                import asyncio
+                await asyncio.sleep(1.5)  # a running job stops on its next chunk
             try:
-                await qy.edit_message_text(queue_text(), parse_mode="HTML", reply_markup=qy.message.reply_markup)
+                await qy.edit_message_text(queue_text(), parse_mode="HTML", reply_markup=queue_kb())
             except Exception:  # noqa: BLE001  (message not modified)
                 pass
             return
