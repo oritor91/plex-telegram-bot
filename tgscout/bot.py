@@ -61,6 +61,10 @@ async def start_bot(sc) -> Application:
     s, cat = sc.s, sc.cat
     app = Application.builder().token(s.bot_token).build()
     allowed = set(s.allowed_users)
+    chat = None
+    if s.anthropic_key:
+        from .chat import Chat
+        chat = Chat(sc, s.anthropic_key)
 
     def guard(fn):
         async def inner(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -110,9 +114,49 @@ async def start_bot(sc) -> Application:
             return await update.message.reply_text(
                 f"Watch @{bare[0]} for new shows and movies?",
                 reply_markup=Kb([[Btn("👁 Watch this channel", callback_data=f"wn:{bare[0]}")]]))
+        if not items and chat and text_in.strip() and not text_in.startswith("/"):
+            return await ask_claude(update, ctx, text_in)
         if not items:
             return await update.message.reply_text("Send me t.me links (one per line), forward a video, or try /new.")
         await send_cards(update, items)
+
+    async def ask_claude(update: Update, ctx, text: str):
+        cid = update.effective_chat.id
+        await ctx.bot.send_chat_action(cid, "typing")
+
+        async def offer(name: str, i: dict) -> str:
+            if name == "show_queue":
+                await ctx.bot.send_message(cid, queue_text(), parse_mode="HTML", reply_markup=queue_kb())
+                return "Posted the queue with pause/resume/cancel buttons."
+            if name == "offer_downloads":
+                ids = [int(x) for x in i["item_ids"]][:10]
+                posted, skipped = [], []
+                for iid in ids:
+                    it = cat.item(iid)
+                    if not it or not it["title_key"]:
+                        skipped.append(iid)
+                        continue
+                    text_c, kb = _card(sc.view_item(it))
+                    await ctx.bot.send_message(cid, text_c, parse_mode="HTML", reply_markup=kb)
+                    posted.append(iid)
+                note = f"Posted {len(posted)} card(s) with Download buttons."
+                return note + (f" Not posted (unknown or not matched to a title): {skipped}." if skipped else "")
+            if name == "offer_follow":
+                t = cat.title(str(i["title_key"]))
+                if not t or t["kind"] != "show":
+                    raise ValueError("No show with that title_key")
+                any_item = cat.one("SELECT id FROM items WHERE title_key=? ORDER BY posted_at DESC LIMIT 1", t["title_key"])
+                if not any_item:
+                    raise ValueError("That show has no posts yet")
+                seasons = sorted({int(x) for x in i.get("seasons") or [] if 0 <= int(x) < 100})
+                label = f"☆ Follow {t['name']}" + (f" · season{'s' if len(seasons) > 1 else ''} {', '.join(map(str, seasons))}" if seasons else " · all seasons")
+                await ctx.bot.send_message(cid, label[2:] + "?", reply_markup=Kb([[Btn(label, callback_data=f"fz:{any_item['id']}:{','.join(map(str, seasons))}")]]))
+                return "Posted a Follow button."
+            raise ValueError(f"unknown offer {name}")
+
+        reply = await chat.ask(cid, text, offer)
+        if reply.strip():
+            await update.message.reply_text(reply[:4000])
 
     @guard
     async def on_forward(update: Update, ctx):
@@ -335,6 +379,14 @@ async def start_bot(sc) -> Application:
         elif kind == "dl":
             job = sc.dl.enqueue(item_id, cat.title(item["title_key"]), "manual", f"tg:{update.effective_user.id}")
             await qy.answer("Queued ⬇️" if job["state"] == "queued" else f"Already {job['state']}")
+        elif kind == "fz":
+            t = cat.title(item["title_key"])
+            seasons = rest.split(":", 1)[1] if ":" in rest else ""
+            cat.x("UPDATE titles SET follow=1, follow_seasons=? WHERE title_key=?", seasons or None, t["title_key"])
+            n = await sc.gap_fill(t["title_key"])
+            await qy.answer(f"Following {t['name']}" + (f" · season(s) {seasons}" if seasons else "") + (f" — {n} episodes queued" if n else ""))
+            return await qy.edit_message_text(f"★ Following {t['name']}" + (f" · season(s) {seasons}" if seasons else " · all seasons")
+                                             + (f"\n{n} episode(s) queued" if n else ""))
         elif kind == "fs":
             t = cat.title(item["title_key"])
             season = item["season"] or 1
@@ -367,6 +419,13 @@ async def start_bot(sc) -> Application:
     app.add_handler(CommandHandler("search", cmd_search))
     app.add_handler(CommandHandler("follow", cmd_follow))
     app.add_handler(CommandHandler("watch", cmd_watch))
+
+    @guard
+    async def cmd_reset(update: Update, ctx):
+        if chat:
+            chat.reset(update.effective_chat.id)
+        await update.message.reply_text("Fresh start. Ask me anything about shows and movies.")
+    app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("channels", cmd_channels))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("shows", cmd_shows))
@@ -387,6 +446,7 @@ async def start_bot(sc) -> Application:
         BotCommand("follow", "Shows that download automatically"),
         BotCommand("channels", "Watched channels; browse and add yours"),
         BotCommand("watch", "Watch a channel: /watch @name"),
+        BotCommand("reset", "Start a new chat with Claude"),
         BotCommand("shows", "Shows in the library"),
         BotCommand("notify", "Post a message to the channel"),
         BotCommand("poll", "Post a yes/no poll to the channel"),

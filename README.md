@@ -40,3 +40,11 @@ so Plex never sees half a file. Interrupted downloads resume.
 ## Tests
 
 `.venv/bin/python -m pytest`
+
+## Chat (Claude)
+
+Write to the bot in Hebrew or English ("what's missing from The Chef?", "get me season 3", "what came out tonight?").
+Claude (claude-opus-5-5, low effort, prompt-cached) looks things up with read-only tools and answers in text; to act it
+posts the usual cards (Download / Follow / queue buttons) and you tap. It never downloads or changes anything itself.
+Uses `ANTHROPIC_API_KEY` from Home OS's `server/local.env` (or `TGSCOUT_ANTHROPIC_API_KEY` in secrets.env).
+`/reset` starts a new conversation; one also starts after 45 minutes idle.

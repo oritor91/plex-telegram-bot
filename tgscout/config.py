@@ -80,6 +80,7 @@ class Settings:
     sonarr: tuple[str, str]  # (url, key)
     radarr: tuple[str, str]
     tmdb_token: str = ""
+    anthropic_key: str = ""
     channels: list[str] = field(default_factory=list)
 
     @property
@@ -122,5 +123,6 @@ def load() -> Settings:
         sonarr=(arr.get("sonarr_url", "http://127.0.0.1:8989"), arr_env.get("HOMEPAGE_VAR_SONARR_KEY", "")),
         radarr=(arr.get("radarr_url", "http://127.0.0.1:7878"), arr_env.get("HOMEPAGE_VAR_RADARR_KEY", "")),
         tmdb_token=sec.get("TGSCOUT_TMDB_TOKEN") or _read_env(Path(arr.get("homeos_env", "~/monitoring_ui/server/local.env")).expanduser()).get("TMDB_API_KEY", ""),
+        anthropic_key=sec.get("TGSCOUT_ANTHROPIC_API_KEY") or _read_env(Path(arr.get("homeos_env", "~/monitoring_ui/server/local.env")).expanduser()).get("ANTHROPIC_API_KEY", ""),
         channels=[c["ref"] for c in cfg.get("channels", []) if c.get("ref")],
     )
