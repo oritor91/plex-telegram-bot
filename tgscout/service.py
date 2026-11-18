@@ -17,6 +17,7 @@ from telethon.utils import get_peer_id
 from .catalog import Catalog
 from .client import is_media, item_from_message, make_client
 from .config import Settings
+from . import drive
 from .download import Downloader, destination, episodes_on_disk, guarded, DriveStuck
 from .match import Matcher
 
@@ -341,7 +342,7 @@ def make_app(sc: Scout) -> web.Application:
     @r.get("/health")
     async def health(_):
         return J({"ok": True, "authorized": await sc.client.is_user_authorized(), "uptime": int(time.time() - sc.started),
-                  "channels": len(sc.watched), "paused": sc.dl.paused_reason, "drive_error": sc.drive_error,
+                  "channels": len(sc.watched), "paused": sc.dl.paused_reason, "drive_error": sc.drive_error or (f"media drive not responding ({drive.hung()} calls hung)" if drive.hung() else None),
                   "queue": cat.one("SELECT COUNT(*) n FROM jobs WHERE state IN ('queued','running')")["n"]})
 
     @r.get("/new")

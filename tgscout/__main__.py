@@ -102,6 +102,7 @@ async def cmd_dryrun(s, cat: Catalog, limit: int):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     logging.getLogger("telethon").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per poll, with the bot token in the URL
     ap = argparse.ArgumentParser(prog="tgscout")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("login")

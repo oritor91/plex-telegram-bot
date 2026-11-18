@@ -12,6 +12,7 @@ from typing import Awaitable, Callable
 
 from .catalog import Catalog
 from .config import Settings
+from .drive import DriveStuck, guarded  # noqa: F401  (re-exported)
 from .parse import parse
 
 log = logging.getLogger("tgscout.download")
@@ -20,21 +21,8 @@ _BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 SPLIT_RE = re.compile(r"\.\d{3}$")
 
 
-class DriveStuck(Exception):
-    pass
-
-
 class _Pause(Exception):
     """Stop a running job but keep its .part so it resumes from there."""
-
-
-async def guarded(fn, *args, timeout=30):
-    """Run a blocking filesystem call off-thread with a timeout. A wedged /Volumes drive
-    raises DriveStuck instead of freezing the service (lesson from the 2026-11-04 hang)."""
-    try:
-        return await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout)
-    except asyncio.TimeoutError as e:
-        raise DriveStuck(f"{getattr(fn, '__name__', fn)} took over {timeout}s") from e
 
 
 def safe(name: str) -> str:

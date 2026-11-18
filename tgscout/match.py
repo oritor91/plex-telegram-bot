@@ -6,7 +6,6 @@ Order: remembered alias -> existing Plex folder (fuzzy, Hebrew or English) -> TM
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import re
@@ -17,6 +16,7 @@ from rapidfuzz import fuzz, process
 
 from .catalog import Catalog
 from .config import Settings
+from .drive import DriveStuck, guarded
 from .parse import Parsed, title_key
 
 log = logging.getLogger("tgscout.match")
@@ -64,10 +64,10 @@ class Matcher:
                                                "kids": kids, "year": y})
             return out
         try:  # the media drive can wedge; never let that hang the caller
-            self.folders = await asyncio.wait_for(asyncio.to_thread(scan), 15)
+            self.folders = await guarded(scan, timeout=15)
             self._folders_at = time.time()
-        except asyncio.TimeoutError:
-            log.warning("listing library folders timed out; keeping the old index")
+        except DriveStuck as e:
+            log.warning("listing library folders failed (%s); keeping the old index", e)
 
     def _local(self, key: str, kind: str | None) -> dict | None:
         if key in self.folders:
