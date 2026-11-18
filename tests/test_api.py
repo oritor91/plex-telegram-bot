@@ -178,3 +178,30 @@ async def test_titles_list_posted_seasons_and_downloads(scout):
     f = next(r for r in rows if r["title_key"] == "fauda")
     assert f["seasons_posted"] == [4, 5] and f["items"] == 3 and f["downloading"] == 1 and isinstance(f["id"], int)
     await c.close()
+
+
+async def test_skipped_episodes_dont_come_back(scout):
+    """Home OS deleted an episode on purpose: following must not download it again, until it's restored."""
+    c = await client_for(scout)
+    H = {"Authorization": "Bearer tok"}
+    r = await (await c.post("/titles-skip", json={"folder": "shows/Fauda", "episodes": [[5, 2]], "skip": True}, headers=H)).json()
+    assert r == {"title": "fauda", "episodes": 1}
+    r = await (await c.post("/titles/fauda", json={"follow": True}, headers=H)).json()
+    assert r["queued"] == 1  # only E01
+    # restored in Home OS: it may download again
+    await c.post("/titles-skip", json={"folder": "shows/Fauda", "episodes": [[5, 2]], "skip": False}, headers=H)
+    assert await scout.gap_fill("fauda") == 1
+    # a folder Scout doesn't know is fine, and bad input is refused
+    r = await (await c.post("/titles-skip", json={"folder": "shows/Other", "episodes": [[1, 1]], "skip": True}, headers=H)).json()
+    assert r == {"title": None, "episodes": 0}
+    assert (await c.post("/titles-skip", json={"folder": "shows/Fauda", "episodes": [["x", 1]], "skip": True}, headers=H)).status == 400
+    await c.close()
+
+
+async def test_skip_finds_title_by_tmdb_id_in_folder(scout):
+    c = await client_for(scout)
+    H = {"Authorization": "Bearer tok"}
+    scout.cat.x("UPDATE titles SET folder=NULL, tmdb_id=76773 WHERE title_key='fauda'")
+    r = await (await c.post("/titles-skip", json={"folder": "shows/Fauda (2015) {tmdb-76773}", "episodes": [[5, 1]], "skip": True}, headers=H)).json()
+    assert r == {"title": "fauda", "episodes": 1}
+    await c.close()

@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS jobs (
   created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state);
+-- episodes deleted on purpose in Home OS: following never downloads them again (until restored there)
+CREATE TABLE IF NOT EXISTS skips (title_key TEXT NOT NULL, season INTEGER NOT NULL, episode INTEGER NOT NULL,
+  PRIMARY KEY (title_key, season, episode));
 """
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from pathlib import Path
 
@@ -106,11 +107,12 @@ class Scout:
             title["title_key"], season, episode))
 
     def was_cancelled(self, title: dict, season, episode) -> bool:
-        """You cancelled this episode (from any channel's copy): automatic downloads leave it alone.
-        Download still works for it when you ask."""
+        """You cancelled this episode (from any channel's copy), or deleted it in Home OS: automatic downloads leave
+        it alone. Download still works for it when you ask."""
         return bool(self.cat.one(
             """SELECT 1 FROM items WHERE title_key=? AND season IS ? AND episode=? AND status='cancelled'""",
-            title["title_key"], season, episode))
+            title["title_key"], season, episode)) or bool(self.cat.one(
+            "SELECT 1 FROM skips WHERE title_key=? AND season=? AND episode=?", title["title_key"], season or 1, episode))
 
     async def gap_fill(self, title_key: str) -> int:
         """Queue every catalogued episode of a followed show that isn't on disk yet (best copy each)."""
@@ -419,6 +421,25 @@ def make_app(sc: Scout) -> web.Application:
         if sc.matcher:
             sc.matcher._folders_at = 0  # re-list library folders on the next match
         return J({"titles": n_titles, "jobs": n_jobs, "running": 0})
+
+    @r.post("/titles-skip")
+    async def titles_skip(req):
+        """Home OS deleted episodes of a library folder (skip=true), or restored them (skip=false). The title is found by
+        its folder, else by the {tmdb-N} in the folder name; a folder Scout doesn't know needs nothing."""
+        b = await req.json()
+        folder = str(b["folder"]).strip("/")
+        eps = [(int(s_), int(e)) for s_, e in b["episodes"]]
+        t = cat.one("SELECT title_key FROM titles WHERE folder=?", folder)
+        if not t and (m := re.search(r"\{tmdb-(\d+)\}", folder)):
+            t = cat.one("SELECT title_key FROM titles WHERE tmdb_id=?", int(m.group(1)))
+        if not t:
+            return J({"title": None, "episodes": 0})
+        for s_, e in eps:
+            if b.get("skip", True):
+                cat.x("INSERT OR IGNORE INTO skips VALUES (?,?,?)", t["title_key"], s_, e)
+            else:
+                cat.x("DELETE FROM skips WHERE title_key=? AND season=? AND episode=?", t["title_key"], s_, e)
+        return J({"title": t["title_key"], "episodes": len(eps)})
 
     @r.get("/unmatched")
     async def unmatched(_):
