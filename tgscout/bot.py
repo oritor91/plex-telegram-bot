@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import logging
+import os
 import re
 import time
 
@@ -211,6 +212,45 @@ async def start_bot(sc) -> Application:
         m = re.match(r"https?://t\.me/(?:s/)?([\w\d_]+)/?$", ref)
         ch = await sc.add_channel(f"@{m.group(1)}" if m else ref)
         await update.message.reply_text(f"👁 Watching {ch['title']}. Reading its recent posts now; try /new in a minute.")
+
+    # Night watch lives in Home OS: listen to the kids' rooms for a few hours while Ori is out (Home OS pushes alerts).
+    homeos = os.environ.get("HOMEOS_URL", "http://10.100.102.113:3100")
+
+    async def homeos_call(method: str, path: str, body: dict | None = None) -> dict:
+        import aiohttp
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as http:
+            async with http.request(method, homeos + path, json=body, headers={"x-profile": "ori"}) as r:
+                data = await r.json(content_type=None)
+                if r.status >= 400:
+                    raise RuntimeError(data.get("error") or f"Home OS said {r.status}")
+                return data
+
+    def hm(ms) -> str:
+        import datetime
+        return datetime.datetime.fromtimestamp(ms / 1000).strftime("%H:%M")
+
+    @guard
+    async def cmd_nightwatch(update: Update, ctx):
+        arg = " ".join(ctx.args).strip().lower()
+        if arg in ("off", "stop"):
+            await homeos_call("DELETE", "/api/nightwatch")
+            return await update.message.reply_text("🌙 Night watch is off.")
+        if arg in ("+1", "+1h", "more", "extend"):
+            st = await homeos_call("POST", "/api/nightwatch/extend", {"minutes": 60})
+            return await update.message.reply_text(f"🌙 Watching until {hm(st['until'])}.")
+        if arg in ("", "status", "?"):
+            st = await homeos_call("GET", "/api/nightwatch")
+            if not st["armed"]:
+                return await update.message.reply_text(
+                    "🌙 Night watch is off.\n/nightwatch 3 — listen for 3 hours\n/nightwatch 23:30 — until a time\n/nightwatch +1 · /nightwatch off")
+            ups = [e for e in st["episodes"] if not st["since"] or e["start"] >= st["since"]]
+            return await update.message.reply_text(
+                f"🌙 Watching until {hm(st['until'])}. " + (f"{len(ups)} wake-up(s) so far, {len(st['alerts'])} alert(s)." if ups else "All quiet so far."))
+        body = {"until": arg} if re.fullmatch(r"\d{1,2}:\d{2}", arg) else {"hours": float(arg.rstrip("h"))} if re.fullmatch(r"\d+(\.\d+)?h?", arg) else None
+        if body is None:
+            return await update.message.reply_text("Usage: /nightwatch 3 (hours) · /nightwatch 23:30 · /nightwatch +1 · /nightwatch off")
+        st = await homeos_call("POST", "/api/nightwatch", body)
+        await update.message.reply_text(f"🌙 Night watch on until {hm(st['until'])}. You'll get a push only if it's a rough night.")
 
     def channels_view(browse: list[dict] | None = None):
         rows = cat.q("""SELECT c.*, COUNT(i.id) n FROM channels c LEFT JOIN items i ON i.channel_id=c.id
@@ -479,6 +519,7 @@ async def start_bot(sc) -> Application:
     app.add_handler(CommandHandler("search", cmd_search))
     app.add_handler(CommandHandler("follow", cmd_follow))
     app.add_handler(CommandHandler("watch", cmd_watch))
+    app.add_handler(CommandHandler("nightwatch", cmd_nightwatch))
 
     @guard
     async def cmd_reset(update: Update, ctx):
@@ -506,6 +547,7 @@ async def start_bot(sc) -> Application:
         BotCommand("follow", "Shows that download automatically"),
         BotCommand("channels", "Watched channels; browse and add yours"),
         BotCommand("watch", "Watch a channel: /watch @name"),
+        BotCommand("nightwatch", "Listen to the kids while you're out: /nightwatch 3"),
         BotCommand("reset", "Start a new chat with Claude"),
         BotCommand("shows", "Shows in the library"),
         BotCommand("notify", "Post a message to the channel"),
