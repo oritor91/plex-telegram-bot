@@ -5,9 +5,27 @@ so clips, compilations and other shows on the same channel never land in Plex.
 """
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
+import os
 import re
+import shutil
+import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+from .drive import DriveStuck, guarded
+
+if TYPE_CHECKING:
+    from .config import Settings
+
+log = logging.getLogger("tgscout.youtube")
+NODE = "/opt/homebrew/bin/node"
+LIST_TIMEOUT = 300
+DL_TIMEOUT = 3600
 
 EPISODE_RE = re.compile(r"עונה\s*(\d+)\s*פרק\s*(\d+)")
 
@@ -34,3 +52,107 @@ def accept(src: Source, title: str, duration: float | None) -> tuple[int, int] |
 
 def dest_path(show_dir: Path, show: str, season: int, episode: int, ext: str) -> Path:
     return show_dir / f"Season {season:02}" / f"{show} - S{season:02}E{episode:02}.{ext}"
+
+
+Runner = Callable[[list[str], float], Awaitable[tuple[int, str, str]]]
+
+
+async def run_cmd(args: list[str], timeout: float) -> tuple[int, str, str]:
+    """Run a command in its own process; kill it if it runs past `timeout`."""
+    proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return -9, "", f"timed out after {timeout:.0f}s"
+    return proc.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace")
+
+
+def _venv_bin(name: str) -> str:
+    return str(Path(sys.executable).parent / name)
+
+
+class YouTubeSync:
+    def __init__(self, s: Settings, run: Runner = run_cmd, ytdlp: str | None = None):
+        self.s, self.run = s, run
+        self.ytdlp = ytdlp or _venv_bin("yt-dlp")
+        self.js = ["--js-runtimes", f"node:{NODE}"] if os.path.exists(NODE) else []
+
+    async def list_videos(self, src: Source) -> list[dict]:
+        rc, out, err = await self.run([self.ytdlp, "--flat-playlist", "-J", *self.js, src.url], LIST_TIMEOUT)
+        if rc != 0:
+            log.error("youtube: listing %s failed (%s): %s", src.url, rc, err.strip()[-300:])
+            return []
+        try:
+            entries = json.loads(out).get("entries") or []
+        except (ValueError, AttributeError) as e:
+            log.error("youtube: listing %s returned bad JSON: %s", src.url, e)
+            return []
+        return [{"id": e["id"], "title": e.get("title") or "", "duration": e.get("duration")}
+                for e in entries if isinstance(e, dict) and e.get("id")]
+
+    async def sync(self, src: Source) -> list[Path]:
+        """Download every accepted episode not already in the show folder. Never raises."""
+        from .download import episodes_on_disk  # download imports config, which imports this module
+
+        placed: list[Path] = []
+        try:
+            videos = await self.list_videos(src)
+            show_dir = self.s.lib_dir("episode", kids=True) / src.show
+            have = await guarded(episodes_on_disk, show_dir)
+            for v in videos:
+                ep = accept(src, v["title"], v["duration"])
+                if ep is None:
+                    if src.match in v["title"]:
+                        log.info("youtube: skipped %r (%s s)", v["title"], v["duration"])
+                    continue
+                if ep in have:
+                    continue
+                if (await guarded(shutil.disk_usage, self.s.media_root)).free < self.s.min_free_bytes:
+                    log.warning("youtube: drive is low on space; stopping for today")
+                    break
+                if path := await self._download(v["id"], show_dir, src.show, *ep):
+                    placed.append(path)
+                    have.add(ep)
+                    log.info("youtube: %s S%02dE%02d -> %s", src.show, *ep, path)
+        except DriveStuck as e:
+            log.error("youtube: drive problem, giving up for today: %s", e)
+        except Exception:  # noqa: BLE001  never take Scout down
+            log.exception("youtube: sync of %s failed", src.url)
+        return placed
+
+    async def _download(self, vid: str, show_dir: Path, show: str, season: int, episode: int) -> Path | None:
+        await guarded(os.makedirs, self.s.incoming, 0o755, True)
+        rc, _out, err = await self.run(
+            [self.ytdlp, "-f", "bv*[height<=1080]+ba/b[height<=1080]", "--merge-output-format", "mp4",
+             "--no-playlist", "--no-progress", *self.js, "-o", str(self.s.incoming / f"yt-{vid}.%(ext)s"),
+             f"https://www.youtube.com/watch?v={vid}"], DL_TIMEOUT)
+        if rc != 0:
+            log.error("youtube: download of %s failed (%s): %s", vid, rc, err.strip()[-300:])
+            return None
+        files = [p for p in await guarded(lambda: list(self.s.incoming.glob(f"yt-{vid}.*")))
+                 if p.suffix not in (".part", ".ytdl")]
+        if not files:
+            log.error("youtube: %s downloaded but no file found", vid)
+            return None
+        dest = dest_path(show_dir, show, season, episode, files[0].suffix.lstrip("."))
+        await guarded(os.makedirs, dest.parent, 0o755, True)
+        await guarded(shutil.move, str(files[0]), str(dest), timeout=600)
+        return dest
+
+    async def update(self) -> None:
+        rc, _out, err = await self.run([sys.executable, "-m", "pip", "install", "-q", "-U", "yt-dlp"], 600)
+        if rc != 0:
+            log.warning("youtube: yt-dlp update failed: %s", err.strip()[-300:])
+
+    async def loop(self, interval_s: float = 86400, first_delay_s: float = 120) -> None:
+        await asyncio.sleep(first_delay_s)
+        while True:
+            try:
+                await self.update()
+                for src in self.s.youtube:
+                    await self.sync(src)
+            except Exception:  # noqa: BLE001
+                log.exception("youtube: daily run failed")
+            await asyncio.sleep(interval_s)

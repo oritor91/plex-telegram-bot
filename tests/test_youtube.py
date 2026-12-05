@@ -67,3 +67,117 @@ def test_config_youtube_defaults_empty(tmp_path, monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(c)
+
+
+# --- sync ---------------------------------------------------------------------------------------
+import json  # noqa: E402
+
+import pytest  # noqa: E402
+
+from tgscout import youtube  # noqa: E402
+from tgscout.drive import DriveStuck  # noqa: E402
+from tgscout.youtube import YouTubeSync  # noqa: E402
+from test_match import settings  # noqa: E402
+
+LISTING = [
+    {"id": "ep1", "title": PAW, "duration": 1405},
+    {"id": "comp", "title": "מפרץ ההרפתקאות: עונה 1 פרק 1 - שעה של פרקים", "duration": 3600},
+    {"id": "clip", "title": "מפרץ ההרפתקאות: עונה 2 פרק 3 קטע", "duration": 120},
+    {"id": "other", "title": "שמרטפים: עונה 1 פרק 2", "duration": 1400},
+]
+
+
+class FakeRun:
+    """Stands in for yt-dlp: answers the listing call, and 'downloads' by writing incoming/yt-<id>.mp4."""
+
+    def __init__(self, incoming: Path, listing=LISTING, list_out=None, dl_rc=0):
+        self.incoming, self.listing, self.list_out, self.dl_rc = incoming, listing, list_out, dl_rc
+        self.downloads: list[str] = []
+
+    async def __call__(self, args, timeout):
+        if "--flat-playlist" in args:
+            return 0, self.list_out if self.list_out is not None else json.dumps({"entries": self.listing}), ""
+        vid = args[-1].rsplit("=", 1)[-1]
+        self.downloads.append(vid)
+        if self.dl_rc == 0:
+            self.incoming.mkdir(parents=True, exist_ok=True)
+            (self.incoming / f"yt-{vid}.mp4").write_bytes(b"video")
+        return self.dl_rc, "", "boom" if self.dl_rc else ""
+
+
+@pytest.fixture
+def env(tmp_path):
+    s = settings(tmp_path)
+    (tmp_path / "kids").mkdir()
+    return s, tmp_path
+
+
+def show_dir(root):
+    return root / "kids" / "PAW Patrol (2013)"
+
+
+async def test_sync_downloads_only_accepted(env):
+    s, root = env
+    run = FakeRun(s.incoming)
+    await YouTubeSync(s, run=run).sync(SRC)
+    assert run.downloads == ["ep1"]
+
+
+async def test_download_lands_in_library(env):
+    s, root = env
+    placed = await YouTubeSync(s, run=FakeRun(s.incoming)).sync(SRC)
+    target = show_dir(root) / "Season 13" / "PAW Patrol (2013) - S13E01.mp4"
+    assert placed == [target] and target.read_bytes() == b"video"
+    assert not list(s.incoming.glob("yt-*"))
+
+
+async def test_sync_skips_episode_on_disk(env):
+    s, root = env
+    (show_dir(root) / "Season 13").mkdir(parents=True)
+    (show_dir(root) / "Season 13" / "PAW Patrol (2013) - S13E01.mp4").write_bytes(b"old")
+    run = FakeRun(s.incoming, listing=[{"id": "reupload", "title": PAW, "duration": 1400}])
+    assert await YouTubeSync(s, run=run).sync(SRC) == []
+    assert run.downloads == []
+
+
+async def test_failed_download_leaves_library_clean(env):
+    s, root = env
+    assert await YouTubeSync(s, run=FakeRun(s.incoming, dl_rc=1)).sync(SRC) == []
+    assert not show_dir(root).exists() or not any(show_dir(root).rglob("*.mp4"))
+
+
+async def test_bad_listing_json(env):
+    s, _ = env
+    run = FakeRun(s.incoming, list_out="not json")
+    assert await YouTubeSync(s, run=run).sync(SRC) == []
+    assert run.downloads == []
+
+
+async def test_low_disk_skips(env):
+    s, _ = env
+    s.min_free_bytes = 10**18
+    run = FakeRun(s.incoming)
+    assert await YouTubeSync(s, run=run).sync(SRC) == []
+    assert run.downloads == []
+
+
+async def test_drive_stuck(env, monkeypatch):
+    s, _ = env
+
+    async def stuck(*_a, **_k):
+        raise DriveStuck("hung")
+    monkeypatch.setattr(youtube, "guarded", stuck)
+    run = FakeRun(s.incoming)
+    assert await YouTubeSync(s, run=run).sync(SRC) == []
+    assert run.downloads == []
+
+
+async def test_list_videos_uses_flat_playlist(env):
+    s, _ = env
+    seen = []
+
+    async def run(args, timeout):
+        seen.append(args)
+        return 0, json.dumps({"entries": LISTING[:1]}), ""
+    assert await YouTubeSync(s, run=run).list_videos(SRC) == [{"id": "ep1", "title": PAW, "duration": 1405}]
+    assert "--flat-playlist" in seen[0] and seen[0][-1] == "u"
