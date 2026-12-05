@@ -101,3 +101,18 @@ def test_users_legacy(tmp_path, monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(c)
+
+
+def test_default_toml_users_example_uncommented(tmp_path, monkeypatch):
+    import tgscout.config as c
+    text = c.DEFAULT_TOML.replace('# [users]', '[users]').replace('# "195287821"', '"195287821"')
+    (tmp_path / "config.toml").write_text(text)
+    monkeypatch.setenv("TGSCOUT_HOME", str(tmp_path))
+    importlib.reload(c)
+    try:
+        s = c.load()
+        assert s.users == {195287821: "ori"}
+        assert s.family_chat == 0
+    finally:
+        monkeypatch.undo()
+        importlib.reload(c)

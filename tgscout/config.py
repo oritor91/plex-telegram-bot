@@ -18,10 +18,6 @@ DEFAULT_TOML = """\
 # Telegram user ids allowed to use the bot (find yours by messaging @userinfobot).
 allowed_users = []
 
-# Who is who: Telegram user id = name Home OS knows them by.
-# [users]
-# "195287821" = "ori"
-
 # The family group chat id (0 = none).
 family_chat = 0
 
@@ -55,6 +51,11 @@ radarr_url = "http://127.0.0.1:7878"
 # Channels to watch. Add with:  python -m tgscout channels add @name
 # [[channels]]
 # ref = "@somechannel"
+
+# Who is who: Telegram user id = name Home OS knows them by.
+# Keep this table last, so the keys above stay top-level when you uncomment it.
+# [users]
+# "195287821" = "ori"
 """
 
 
