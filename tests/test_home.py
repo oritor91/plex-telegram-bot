@@ -1,6 +1,11 @@
 import importlib
+import socket
 
-from tgscout.home import Buttons, Sessions, addressed, proposal_rows, split_text
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from tgscout.home import Buttons, HomeOS, HomeOSError, Sessions, addressed, proposal_rows, split_text
 
 
 def test_sessions_idle():
@@ -116,3 +121,66 @@ def test_default_toml_users_example_uncommented(tmp_path, monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(c)
+
+
+@pytest.fixture
+async def fake_home():
+    seen: list[dict] = []
+
+    async def chat(req):
+        seen.append({"headers": dict(req.headers), "body": await req.json()})
+        return web.json_response({"session": "s1", "text": "hello", "proposals": []})
+
+    async def confirm(req):
+        return web.json_response({"error": "That conversation is gone"}, status=400)
+
+    async def stt(req):
+        seen.append({"headers": dict(req.headers), "raw": await req.read()})
+        return web.json_response({"text": "said this"})
+
+    app = web.Application()
+    app.router.add_post("/api/telegram/agent/chat", chat)
+    app.router.add_post("/api/telegram/agent/confirm", confirm)
+    app.router.add_post("/api/telegram/stt", stt)
+    server = TestServer(app)
+    await server.start_server()
+    home = HomeOS(str(server.make_url("")).rstrip("/"), "tok")
+    yield home, seen
+    await home.close()
+    await server.close()
+
+
+async def test_homeos_chat_headers(fake_home):
+    home, seen = fake_home
+    r = await home.chat("ori", None, "hi")
+    assert r == {"session": "s1", "text": "hello", "proposals": []}
+    assert seen[0]["headers"]["Authorization"] == "Bearer tok"
+    assert seen[0]["headers"]["x-profile"] == "ori"
+    assert seen[0]["body"] == {"session": None, "text": "hi"}
+
+
+async def test_homeos_error_field(fake_home):
+    home, _ = fake_home
+    with pytest.raises(HomeOSError, match="That conversation is gone"):
+        await home.confirm("ori", "s1", [])
+
+
+async def test_homeos_error_text():
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    home = HomeOS(f"http://127.0.0.1:{port}", "tok")
+    try:
+        with pytest.raises(HomeOSError) as e:
+            await home.call("GET", "/api/nightwatch", "ori")
+        assert str(e.value).startswith("Home OS isn't answering")
+    finally:
+        await home.close()
+
+
+async def test_homeos_stt_body(fake_home):
+    home, seen = fake_home
+    assert await home.stt("ori", b"OggS-bytes") == "said this"
+    assert seen[0]["raw"] == b"OggS-bytes"
+    assert seen[0]["headers"]["Content-Type"] == "audio/ogg"
+    assert seen[0]["headers"]["x-profile"] == "ori"

@@ -4,9 +4,65 @@ from __future__ import annotations
 import secrets
 from collections import OrderedDict
 
+import aiohttp
+
 
 class HomeOSError(Exception):
     pass
+
+
+class HomeOS:
+    """Client for Home OS's Telegram routes (Bearer token + x-profile on every call)."""
+
+    def __init__(self, url: str, token: str):
+        self.url = url.rstrip("/")
+        self.token = token
+        self._http: aiohttp.ClientSession | None = None
+
+    async def close(self) -> None:
+        if self._http and not self._http.closed:
+            await self._http.close()
+
+    async def _request(self, method: str, path: str, profile: str, *, timeout: float = 30,
+                       json: dict | None = None, data: bytes | None = None,
+                       content_type: str | None = None) -> dict:
+        if self._http is None or self._http.closed:
+            self._http = aiohttp.ClientSession()
+        headers = {"Authorization": f"Bearer {self.token}", "x-profile": profile}
+        if content_type:
+            headers["Content-Type"] = content_type
+        try:
+            async with self._http.request(method, self.url + path, headers=headers, json=json, data=data,
+                                          timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+                try:
+                    payload = await r.json(content_type=None)
+                except ValueError:
+                    payload = None
+                if r.status >= 400:
+                    msg = payload.get("error") if isinstance(payload, dict) else None
+                    raise HomeOSError(str(msg or f"Home OS answered {r.status}"))
+                return payload if isinstance(payload, dict) else {}
+        except (aiohttp.ClientError, TimeoutError) as e:
+            raise HomeOSError(f"Home OS isn't answering: {e or type(e).__name__}") from e
+
+    async def call(self, method: str, path: str, profile: str, body: dict | None = None) -> dict:
+        return await self._request(method, path, profile, json=body)
+
+    async def chat(self, profile: str, session: str | None, text: str) -> dict:
+        return await self._request("POST", "/api/telegram/agent/chat", profile, timeout=120,
+                                   json={"session": session, "text": text})
+
+    async def confirm(self, profile: str, session: str, approved: list[str]) -> dict:
+        return await self._request("POST", "/api/telegram/agent/confirm", profile, timeout=120,
+                                   json={"session": session, "approved": approved})
+
+    async def action(self, profile: str, action: str) -> str:
+        r = await self._request("POST", "/api/telegram/agent/action", profile, json={"action": action})
+        return r.get("text", "")
+
+    async def stt(self, profile: str, audio: bytes) -> str:
+        r = await self._request("POST", "/api/telegram/stt", profile, data=audio, content_type="audio/ogg")
+        return r.get("text", "")
 
 
 class Sessions:
