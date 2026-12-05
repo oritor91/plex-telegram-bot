@@ -18,6 +18,13 @@ DEFAULT_TOML = """\
 # Telegram user ids allowed to use the bot (find yours by messaging @userinfobot).
 allowed_users = []
 
+# Who is who: Telegram user id = name Home OS knows them by.
+# [users]
+# "195287821" = "ori"
+
+# The family group chat id (0 = none).
+family_chat = 0
+
 # Channel the bot announces new arrivals in (leave empty to stay quiet).
 announce_chat = "@plexmedia11"
 
@@ -29,6 +36,9 @@ movies = "movies"
 kids_shows = "kids"
 kids_movies = "kids-movies"
 min_free_gb = 30
+
+[homeos]
+url = "http://10.100.102.113:3100"
 
 [api]
 host = "127.0.0.1"
@@ -82,6 +92,9 @@ class Settings:
     tmdb_token: str = ""
     anthropic_key: str = ""
     channels: list[str] = field(default_factory=list)
+    users: dict[int, str] = field(default_factory=dict)
+    family_chat: int = 0
+    homeos_url: str = "http://10.100.102.113:3100"
 
     @property
     def session_path(self) -> Path:
@@ -103,6 +116,10 @@ def load() -> Settings:
         toml_path.write_text(DEFAULT_TOML)
     cfg = tomllib.loads(toml_path.read_text())
     sec = _read_env(HOME / "secrets.env") | {k: v for k, v in os.environ.items() if k.startswith("TGSCOUT_")}
+    allowed = [int(x) for x in cfg.get("allowed_users", [])]
+    users = {int(k): str(v) for k, v in cfg.get("users", {}).items()}
+    for uid in allowed:
+        users.setdefault(uid, "ori")
     p, arr = cfg.get("paths", {}), cfg.get("arr", {})
     arr_env = _read_env(Path(arr.get("env_file", "~/stacks/homepage/.env")).expanduser())
     return Settings(
@@ -110,7 +127,7 @@ def load() -> Settings:
         api_hash=sec.get("TGSCOUT_API_HASH", ""),
         bot_token=sec.get("TGSCOUT_BOT_TOKEN", ""),
         api_token=sec.get("TGSCOUT_API_TOKEN", ""),
-        allowed_users=[int(x) for x in cfg.get("allowed_users", [])],
+        allowed_users=allowed,
         announce_chat=cfg.get("announce_chat", ""),
         media_root=Path(p.get("media_root", "/Volumes/Media/plex")),
         incoming=Path(p.get("incoming", "/Volumes/Media/plex/.tgscout-incoming")),
@@ -124,5 +141,8 @@ def load() -> Settings:
         radarr=(arr.get("radarr_url", "http://127.0.0.1:7878"), arr_env.get("HOMEPAGE_VAR_RADARR_KEY", "")),
         tmdb_token=sec.get("TGSCOUT_TMDB_TOKEN") or _read_env(Path(arr.get("homeos_env", "~/monitoring_ui/server/local.env")).expanduser()).get("TMDB_API_KEY", ""),
         anthropic_key=sec.get("TGSCOUT_ANTHROPIC_API_KEY") or _read_env(Path(arr.get("homeos_env", "~/monitoring_ui/server/local.env")).expanduser()).get("ANTHROPIC_API_KEY", ""),
+        users=users,
+        family_chat=int(cfg.get("family_chat", 0) or 0),
+        homeos_url=cfg.get("homeos", {}).get("url", "http://10.100.102.113:3100"),
         channels=[c["ref"] for c in cfg.get("channels", []) if c.get("ref")],
     )
