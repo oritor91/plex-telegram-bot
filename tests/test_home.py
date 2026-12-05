@@ -7,7 +7,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from tgscout.home import (Ack, Buttons, HomeOS, HomeOSError, Sessions, addressed, answer_parts, ask_turn, proposal_rows,
-                         resolve_tap, split_text)
+                         resolve_tap, split_text, voice_verdict)
 
 
 def test_sessions_idle():
@@ -441,3 +441,14 @@ def test_alert_rows_rejects_malformed(bad):
     from tgscout.home import alert_rows
     with pytest.raises(ValueError):
         alert_rows(bad, Buttons().put)
+
+
+def test_voice_verdict():
+    fam = -100
+    assert voice_verdict(10, "private", 5, fam, False) == "transcribe"
+    assert voice_verdict(10, "supergroup", fam, fam, True) == "transcribe"
+    assert voice_verdict(10, "supergroup", fam, fam, False) == "ignore"
+    assert voice_verdict(10, "supergroup", -999, fam, True) == "ignore"
+    assert voice_verdict(121, "private", 5, fam, False) == "too_long"
+    assert voice_verdict(120, "private", 5, fam, False) == "transcribe"
+    assert voice_verdict(500, "supergroup", fam, fam, False) == "ignore"

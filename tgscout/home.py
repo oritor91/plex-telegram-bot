@@ -192,6 +192,18 @@ def addressed(text: str | None, chat_type: str, chat_id: int, family_chat: int,
     return None
 
 
+MAX_VOICE_SECONDS = 120
+VOICE_TOO_LONG = "That's over 2 minutes; send a shorter one."
+
+
+def voice_verdict(duration: int | None, chat_type: str, chat_id: int, family_chat: int, reply_to_bot: bool) -> str:
+    """What to do with a voice note: "ignore" (not for the bot), "too_long" or "transcribe"."""
+    # A voice note has no text, so only private chat or a reply to the bot addresses it (placeholder text stands in).
+    if addressed("voice", chat_type, chat_id, family_chat, "", reply_to_bot) is None:
+        return "ignore"
+    return "too_long" if (duration or 0) > MAX_VOICE_SECONDS else "transcribe"
+
+
 def proposal_rows(proposals: list[dict], owner: str, session: str, put) -> list[list[tuple[str, str]]]:
     """Button rows of (label, key). Every payload also lists "group", all keys of the message,
     so using one button can retire its siblings (payloads are stored by reference)."""

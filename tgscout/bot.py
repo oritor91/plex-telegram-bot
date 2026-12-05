@@ -16,7 +16,7 @@ from telegram import BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMark
 from telegram.ext import (Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
-from .home import Ack, Buttons, HomeOS, HomeOSError, Sessions, addressed, alert_rows, answer_parts, ask_turn, resolve_tap
+from .home import Ack, Buttons, HomeOS, HomeOSError, Sessions, VOICE_TOO_LONG, addressed, alert_rows, answer_parts, ask_turn, resolve_tap, voice_verdict
 
 log = logging.getLogger("tgscout.bot")
 LINK = re.compile(r"https?://(?:t\.me|telegram\.me)/(?:(?P<c>c)/)?(?P<chat>[\w\d]+)/(?:\d+/)?(?P<msg>\d+)")
@@ -161,6 +161,25 @@ async def start_bot(sc) -> Application:
         if items:
             return await send_cards(update, items)
         await ask_and_reply(update, ctx.user_data["profile"], text_in)
+
+    @guard
+    async def on_voice(update: Update, ctx):
+        m = update.message
+        if not m or not m.voice:
+            return
+        reply = m.reply_to_message
+        verdict = voice_verdict(m.voice.duration, update.effective_chat.type, update.effective_chat.id, s.family_chat,
+                                bool(reply and reply.from_user and reply.from_user.id == ctx.bot.id))
+        if verdict == "ignore":
+            return
+        if verdict == "too_long":
+            return await m.reply_text(VOICE_TOO_LONG)
+        profile = ctx.user_data["profile"]
+        await update.get_bot().send_chat_action(update.effective_chat.id, "typing")
+        data = await (await m.voice.get_file()).download_as_bytearray()
+        text = await homeos.stt(profile, bytes(data))
+        await m.reply_text("🎤 " + text)
+        await ask_and_reply(update, profile, text)
 
     @guard
     async def cmd_help(update: Update, ctx):
@@ -597,6 +616,7 @@ async def start_bot(sc) -> Application:
     app.add_handler(MessageHandler(private & filters.FORWARDED & (filters.VIDEO | filters.Document.ALL), on_forward))
     app.add_handler(MessageHandler(private & filters.FORWARDED, on_forward_other))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.VOICE, on_voice))
     sc.hub.listeners.append(on_event)
 
     await app.initialize()
