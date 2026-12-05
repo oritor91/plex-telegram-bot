@@ -10,6 +10,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .youtube import Source
+
 HOME = Path(os.environ.get("TGSCOUT_HOME", Path.home() / "Library/Application Support/tgscout"))
 
 DEFAULT_TOML = """\
@@ -51,6 +53,13 @@ concurrent = 2
 env_file = "~/stacks/homepage/.env"
 sonarr_url = "http://127.0.0.1:8989"
 radarr_url = "http://127.0.0.1:7878"
+
+# YouTube channels for the kids library: only full episodes (title has the show name and
+# "עונה N פרק M", 15–40 minutes) are downloaded, once a day.
+# [[youtube]]
+# url = "https://www.youtube.com/channel/<id>/videos"
+# match = "מפרץ ההרפתקאות"
+# show = "PAW Patrol (2013)"
 
 # Channels to watch. Add with:  python -m tgscout channels add @name
 # [[channels]]
@@ -100,6 +109,7 @@ class Settings:
     users: dict[int, str] = field(default_factory=dict)
     family_chat: int = 0
     homeos_url: str = "http://10.100.102.113:3100"
+    youtube: list[Source] = field(default_factory=list)
 
     @property
     def session_path(self) -> Path:
@@ -150,4 +160,6 @@ def load() -> Settings:
         family_chat=int(cfg.get("family_chat", 0) or 0),
         homeos_url=cfg.get("homeos", {}).get("url", "http://10.100.102.113:3100"),
         channels=[c["ref"] for c in cfg.get("channels", []) if c.get("ref")],
+        youtube=[Source(y["url"], y["match"], y["show"], int(float(y.get("min_minutes", 15)) * 60),
+                        int(float(y.get("max_minutes", 40)) * 60)) for y in cfg.get("youtube", [])],
     )
