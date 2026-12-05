@@ -16,7 +16,7 @@ from telegram import BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMark
 from telegram.ext import (Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
-from .home import Buttons, HomeOS, HomeOSError, Sessions, addressed, answer_parts, resolve_tap
+from .home import Ack, Buttons, HomeOS, HomeOSError, Sessions, addressed, answer_parts, resolve_tap
 
 log = logging.getLogger("tgscout.bot")
 LINK = re.compile(r"https?://(?:t\.me|telegram\.me)/(?:(?P<c>c)/)?(?P<chat>[\w\d]+)/(?:\d+/)?(?P<msg>\d+)")
@@ -69,7 +69,8 @@ async def start_bot(sc) -> Application:
     async def close_homeos(_app):
         await homeos.close()
 
-    app = Application.builder().token(s.bot_token).post_shutdown(close_homeos).build()
+    # Concurrent: one Ask call (up to 2 min) must not hold up the other parent or the download buttons.
+    app = Application.builder().token(s.bot_token).concurrent_updates(True).post_shutdown(close_homeos).build()
 
     def guard(fn):
         async def inner(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -515,9 +516,16 @@ async def start_bot(sc) -> Application:
 
     async def on_home_button(update: Update, ctx, key: str):
         qy = update.callback_query
-        tap = await resolve_tap(key, buttons, homeos, sessions, ctx.user_data["profile"],
-                                update.effective_chat.id, update.effective_user.id, time.time())
-        await qy.answer(tap.toast or None, show_alert=tap.alert)
+        ack = Ack(lambda text, alert: qy.answer(text, show_alert=alert))
+        ack.start()
+        try:
+            tap = await resolve_tap(key, buttons, homeos, sessions, ctx.user_data["profile"],
+                                    update.effective_chat.id, update.effective_user.id, time.time())
+        except Exception:
+            await ack.finish(None)  # stop the pending "Working…"; the guard reports the error
+            raise
+        if not await ack.finish(tap.toast or None, tap.alert) and tap.toast:
+            await update.effective_message.reply_text(tap.toast)  # too late for a pop-up
         if tap.drop_keyboard:
             try:
                 await qy.edit_message_reply_markup(None)

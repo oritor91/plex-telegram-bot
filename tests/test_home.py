@@ -6,7 +6,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from tgscout.home import (Buttons, HomeOS, HomeOSError, Sessions, addressed, answer_parts, proposal_rows, resolve_tap,
+from tgscout.home import (Ack, Buttons, HomeOS, HomeOSError, Sessions, addressed, answer_parts, proposal_rows, resolve_tap,
                          split_text)
 
 
@@ -300,3 +300,46 @@ async def test_tap_discuss_stays_open():
         tap = await resolve_tap(k, b, FakeHome(), sessions, "ori", -9, user, 100)
         assert tap.say == "Go ahead, I'm listening."
         assert sessions.get(-9, user, 101) == "s7"
+
+
+class Answers:
+    def __init__(self, fail=False):
+        self.got: list[tuple] = []
+        self.fail = fail
+
+    async def __call__(self, text, alert):
+        if self.fail:
+            raise RuntimeError("Query is too old")
+        self.got.append((text, alert))
+
+
+async def test_ack_fast_outcome_is_the_toast():
+    a = Answers()
+    ack = Ack(a, after=0.05)
+    ack.start()
+    assert await ack.finish("That conversation is gone", True)
+    await asyncio.sleep(0.1)  # the early "Working…" never fires
+    assert a.got == [("That conversation is gone", True)]
+
+
+async def test_ack_slow_outcome_answers_early_then_needs_a_message():
+    a = Answers()
+    home = FakeHome()
+    home.gate = asyncio.Event()
+    b, keys = _ask_buttons(1)
+    ack = Ack(a, after=0.01)
+    ack.start()
+    task = asyncio.create_task(resolve_tap(keys[0], b, home, Sessions(), "shir", 5, 2, 100))
+    await asyncio.sleep(0.05)
+    assert a.got == [("Working…", False)]  # answered while Home OS is still thinking
+    home.gate.set()
+    tap = await task
+    assert tap.alert and tap.toast == "That conversation is gone"
+    assert not await ack.finish(tap.toast, tap.alert)  # the bot must send it as a message
+    assert a.got == [("Working…", False)]
+
+
+async def test_ack_failed_answer_reports_false():
+    ack = Ack(Answers(fail=True), after=10)
+    ack.start()
+    assert not await ack.finish("x")

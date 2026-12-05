@@ -1,6 +1,7 @@
 """Helpers for the Home OS front end: sessions, buttons, text splitting, addressing."""
 from __future__ import annotations
 
+import asyncio
 import secrets
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -236,3 +237,38 @@ async def resolve_tap(key: str, buttons: Buttons, homeos: HomeOS, sessions: Sess
         return Tap(toast=str(e)[:190], alert=True)
     buttons.done(key)
     return Tap(toast="That button expired")
+
+
+class Ack:
+    """Answers a button tap exactly once. Telegram refuses answers that come too late (~15 s), and Home OS can
+    take up to 2 minutes, so a "Working…" toast goes out after `after` seconds; the real outcome then has to be
+    sent as a message (finish() returns False)."""
+
+    def __init__(self, answer, after: float = 5.0):
+        self._answer = answer  # async (text: str | None, show_alert: bool) -> None
+        self.after = after
+        self._done = False
+        self._timer: asyncio.Task | None = None
+
+    def start(self) -> None:
+        self._timer = asyncio.create_task(self._early())
+
+    async def _early(self) -> None:
+        await asyncio.sleep(self.after)
+        await self._send("Working…", False)
+
+    async def _send(self, text: str | None, alert: bool) -> bool:
+        if self._done:
+            return False
+        self._done = True
+        try:
+            await self._answer(text, alert)
+            return True
+        except Exception:  # noqa: BLE001  (query too old: the caller says it in a message)
+            return False
+
+    async def finish(self, text: str | None, alert: bool = False) -> bool:
+        """Answer with the outcome; False when the tap was already answered or the answer failed."""
+        if self._timer:
+            self._timer.cancel()
+        return await self._send(text, alert)
