@@ -161,5 +161,6 @@ def load() -> Settings:
         homeos_url=cfg.get("homeos", {}).get("url", "http://10.100.102.113:3100"),
         channels=[c["ref"] for c in cfg.get("channels", []) if c.get("ref")],
         youtube=[Source(y["url"], y["match"], y["show"], int(float(y.get("min_minutes", 15)) * 60),
-                        int(float(y.get("max_minutes", 40)) * 60)) for y in cfg.get("youtube", [])],
+                        int(float(y.get("max_minutes", 40)) * 60), tuple(y.get("extras", ())),
+                        tuple(y.get("extras_skip", ()))) for y in cfg.get("youtube", [])],
     )

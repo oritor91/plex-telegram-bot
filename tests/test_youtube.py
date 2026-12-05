@@ -243,3 +243,54 @@ async def test_download_prefers_h264_aac(env):
     fmt = [a for a in seen if "--flat-playlist" not in a][0]
     fmt = fmt[fmt.index("-f") + 1]
     assert fmt.startswith("bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/")
+
+
+# --- marathons ("פרקים מלאים ברצף") as specials --------------------------------------------------
+from tgscout.youtube import is_extra  # noqa: E402
+
+XSRC = Source(url="u", match="מפרץ ההרפתקאות", show="PAW Patrol (2013)",
+              extras=("פרקים מלאים", "ספיישל"), extras_skip=("LOFI", "מוזיקה"))
+MARATHON = "מפרץ ההרפתקאות 🐾: פרקים מלאים ברצף! | 178 דקות | ניק ג'וניור"
+
+
+def test_is_extra():
+    assert is_extra(XSRC, MARATHON, 178 * 60)
+    assert is_extra(XSRC, "מפרץ ההרפתקאות 🐾: גיבורי החילוץ | 45 דקות | ספיישל חנוכה", 2728)
+    assert not is_extra(XSRC, "מפרץ ההרפתקאות 🐾 מוזיקה לרקע, להרגעה ולשינה נעימה 🌙 LOFI", 210 * 60)
+    assert not is_extra(XSRC, PAW, 1405)                       # a regular episode, not an extra
+    assert not is_extra(XSRC, "מפרץ ההרפתקאות: עוגה לדובים", 3000)  # long but no keyword
+    assert not is_extra(SRC, MARATHON, 178 * 60)               # extras off unless configured
+    assert not is_extra(XSRC, MARATHON, None)
+
+
+async def test_sync_puts_marathons_in_season_00(env):
+    s, root = env
+    run = FakeRun(s.incoming, listing=[{"id": "mara1", "title": MARATHON, "duration": 10680}])
+    placed = await YouTubeSync(s, run=run).sync(XSRC)
+    assert placed == [show_dir(root) / "Season 00" / "PAW Patrol (2013) - S00E101 [mara1].mp4"]
+
+
+async def test_marathons_not_redownloaded_and_numbered_on(env):
+    s, root = env
+    (show_dir(root) / "Season 00").mkdir(parents=True)
+    (show_dir(root) / "Season 00" / "PAW Patrol (2013) - S00E101 [mara1].mp4").write_bytes(b"x")
+    run = FakeRun(s.incoming, listing=[{"id": "mara1", "title": MARATHON, "duration": 10680},
+                                       {"id": "mara2", "title": MARATHON, "duration": 9000}])
+    placed = await YouTubeSync(s, run=run).sync(XSRC)
+    assert run.downloads == ["mara2"]
+    assert placed == [show_dir(root) / "Season 00" / "PAW Patrol (2013) - S00E102 [mara2].mp4"]
+
+
+def test_config_youtube_extras(tmp_path, monkeypatch):
+    (tmp_path / "config.toml").write_text(
+        'allowed_users = []\n[[youtube]]\nurl = "u"\nmatch = "m"\nshow = "S"\n'
+        'extras = ["פרקים מלאים", "ספיישל"]\nextras_skip = ["LOFI"]\n')
+    monkeypatch.setenv("TGSCOUT_HOME", str(tmp_path))
+    import tgscout.config as c
+    importlib.reload(c)
+    try:
+        y = c.load().youtube[0]
+        assert y.extras == ("פרקים מלאים", "ספיישל") and y.extras_skip == ("LOFI",)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(c)

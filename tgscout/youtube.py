@@ -39,6 +39,8 @@ class Source:
     show: str
     min_s: int = 900
     max_s: int = 2400
+    extras: tuple[str, ...] = ()       # longer videos with one of these in the title go to Season 00
+    extras_skip: tuple[str, ...] = ()  # ...unless they have one of these (e.g. LOFI music)
 
 
 def parse_episode(title: str) -> tuple[int, int] | None:
@@ -50,6 +52,25 @@ def accept(src: Source, title: str, duration: float | None) -> tuple[int, int] |
     if src.match not in title or duration is None or not src.min_s <= duration <= src.max_s:
         return None
     return parse_episode(title)
+
+
+def is_extra(src: Source, title: str, duration: float | None) -> bool:
+    """A marathon/special: longer than an episode, with an extras keyword, and none of the skip words."""
+    return (bool(src.extras) and src.match in title and duration is not None and duration > src.max_s
+            and any(k in title for k in src.extras) and not any(k in title for k in src.extras_skip))
+
+
+EXTRA_RE = re.compile(r"S00E(\d+) \[([^\]]+)\]")
+
+
+def extras_on_disk(season_dir: Path) -> dict[str, int]:
+    """Video id -> special number, from 'Show - S00E101 [id].mp4' names."""
+    out: dict[str, int] = {}
+    if season_dir.is_dir():
+        for f in season_dir.iterdir():
+            if m := EXTRA_RE.search(f.name):
+                out[m.group(2)] = int(m.group(1))
+    return out
 
 
 def dest_path(show_dir: Path, show: str, season: int, episode: int, ext: str) -> Path:
@@ -110,28 +131,38 @@ class YouTubeSync:
             videos = await self.list_videos(src)
             show_dir = self.s.lib_dir("episode", kids=True) / src.show
             have = await guarded(episodes_on_disk, show_dir)
+            extras = await guarded(extras_on_disk, show_dir / "Season 00") if src.extras else {}
             for v in videos:
                 ep = accept(src, v["title"], v["duration"])
-                if ep is None:
+                extra = ep is None and is_extra(src, v["title"], v["duration"])
+                if ep is None and not extra:
                     if src.match in v["title"]:
                         log.info("youtube: skipped %r (%s s)", v["title"], v["duration"])
                     continue
-                if ep in have:
+                if (ep in have) if ep else (v["id"] in extras):
                     continue
                 if (await guarded(shutil.disk_usage, self.s.media_root)).free < self.s.min_free_bytes:
                     log.warning("youtube: drive is low on space; stopping for today")
                     break
-                if path := await self._download(v["id"], show_dir, src.show, *ep):
+                if ep:
+                    dest = dest_path(show_dir, src.show, *ep, "mp4")
+                else:
+                    n = max(extras.values(), default=100) + 1
+                    dest = show_dir / "Season 00" / f"{src.show} - S00E{n:03} [{v['id']}].mp4"
+                if path := await self._download(v["id"], dest):
                     placed.append(path)
-                    have.add(ep)
-                    log.info("youtube: %s S%02dE%02d -> %s", src.show, *ep, path)
+                    if ep:
+                        have.add(ep)
+                    else:
+                        extras[v["id"]] = n
+                    log.info("youtube: %s %r -> %s", src.show, v["title"], path)
         except DriveStuck as e:
             log.error("youtube: drive problem, giving up for today: %s", e)
         except Exception:  # noqa: BLE001  never take Scout down
             log.exception("youtube: sync of %s failed", src.url)
         return placed
 
-    async def _download(self, vid: str, show_dir: Path, show: str, season: int, episode: int) -> Path | None:
+    async def _download(self, vid: str, dest: Path) -> Path | None:
         await guarded(os.makedirs, self.s.incoming, 0o755, True)
         await guarded(self._clear_incoming, vid)  # leftovers of a killed run must never be mistaken for the result
         out = self.s.incoming / f"yt-{vid}.mp4"
@@ -147,7 +178,6 @@ class YouTubeSync:
             log.error("youtube: %s finished but %s is missing", vid, out.name)
             await guarded(self._clear_incoming, vid)
             return None
-        dest = dest_path(show_dir, show, season, episode, "mp4")
         await guarded(os.makedirs, dest.parent, 0o755, True)
         await guarded(shutil.move, str(out), str(dest), timeout=600)
         await guarded(self._clear_incoming, vid)
