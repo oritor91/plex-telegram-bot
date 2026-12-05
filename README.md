@@ -41,10 +41,10 @@ so Plex never sees half a file. Interrupted downloads resume.
 
 `.venv/bin/python -m pytest`
 
-## Chat (Claude)
+## Chat (Home OS Ask)
 
-Write to the bot in Hebrew or English ("what's missing from The Chef?", "get me season 3", "what came out tonight?").
-Claude (claude-opus-5-5, low effort, prompt-cached) looks things up with read-only tools and answers in text; to act it
-posts the usual cards (Download / Follow / queue buttons) and you tap. It never downloads or changes anything itself.
-Uses `ANTHROPIC_API_KEY` from Home OS's `server/local.env` (or `TGSCOUT_ANTHROPIC_API_KEY` in secrets.env).
+Anything you write to the bot that isn't a t.me link goes to Home OS's Ask assistant, as you (`[users]` in config.toml
+maps Telegram ids to Home OS profiles). In the family group (`family_chat`), mention the bot or reply to it. When Ask
+proposes doing something, it comes with buttons; only the person who asked can approve. The bot leaves any other group
+it is added to (the group's id is logged, so you can copy it into `family_chat`).
 `/reset` starts a new conversation; one also starts after 45 minutes idle.

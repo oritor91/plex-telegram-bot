@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import secrets
 from collections import OrderedDict
+from dataclasses import dataclass
 
 import aiohttp
 
@@ -96,6 +97,7 @@ class Buttons:
         self.cap = cap
         self._p: OrderedDict[str, dict] = OrderedDict()
         self._claimed: set[str] = set()
+        self._done: OrderedDict[str, None] = OrderedDict()  # recently used up, to say "Already answered"
 
     def put(self, payload: dict) -> str:
         key = secrets.token_urlsafe(6)  # 8 url-safe chars
@@ -117,8 +119,15 @@ class Buttons:
         self._claimed.discard(key)
 
     def done(self, key: str) -> None:
-        self._p.pop(key, None)
+        if self._p.pop(key, None) is not None:
+            self._done[key] = None
+            while len(self._done) > self.cap:
+                self._done.popitem(last=False)
         self._claimed.discard(key)
+
+    def answered(self, key: str) -> bool:
+        """True while a tap on it is in flight or after it was used up (vs. never known / fallen off)."""
+        return key in self._claimed or key in self._done
 
 
 def split_text(text: str, limit: int = 4000) -> list[str]:
@@ -171,8 +180,59 @@ def proposal_rows(proposals: list[dict], owner: str, session: str, put) -> list[
     if len(proposals) == 1:
         rows = [[("✅ Yes", key(all_ids)), ("No", key([]))]]
     else:
-        rows = [[(str(p.get("summary", ""))[:40], key([p["id"]]))] for p in proposals]
+        rows = [[(str(p.get("summary") or "Do it")[:40], key([p["id"]]))] for p in proposals]
         rows.append([("All", key(all_ids)), ("None", key([]))])
     for payload in payloads:
         payload["group"] = list(keys)
     return rows
+
+
+def answer_parts(r: dict, profile: str, session: str | None, put) -> tuple[list[str], list[list[tuple[str, str]]] | None]:
+    """A Home OS reply as message parts, plus proposal button rows for the last part (None without proposals)."""
+    parts = split_text(r.get("text") or "")
+    proposals = [p for p in (r.get("proposals") or []) if isinstance(p, dict) and p.get("id")]
+    rows = proposal_rows(proposals, profile, session, put) if proposals and session else None
+    return parts, rows
+
+
+@dataclass
+class Tap:
+    """What the bot should do after an h:<key> button tap."""
+    toast: str = ""              # callback answer text
+    alert: bool = False          # show the toast as a pop-up
+    drop_keyboard: bool = False  # remove the buttons from the tapped message
+    append: str = ""             # add this line to the tapped message (an alert's action outcome)
+    answer: dict | None = None   # a Home OS reply to send (after a confirm)
+    session: str | None = None   # its session
+    say: str = ""                # a plain reply
+
+
+async def resolve_tap(key: str, buttons: Buttons, homeos: HomeOS, sessions: Sessions, profile: str,
+                      chat: int, user: int, now: float) -> Tap:
+    """Run a tap on a Home OS button as `profile`. Home OS itself refuses the wrong person; then the
+    button is released so its owner can still use it."""
+    p = buttons.claim(key)
+    if p is None:
+        return Tap(toast="Already answered" if buttons.answered(key) else "That button expired")
+    kind = p.get("k")
+    try:
+        if kind == "ask":
+            r = await homeos.confirm(profile, p["session"], p["ids"])
+            for k in {key, *(p.get("group") or [])}:
+                buttons.done(k)
+            session = r.get("session") or p["session"]
+            sessions.set(chat, user, session, now)
+            return Tap(drop_keyboard=True, answer=r, session=session)
+        if kind == "act":
+            text = await homeos.action(profile, p["action"])
+            buttons.done(key)
+            return Tap(append=f"\n— {profile.capitalize()}: {text or 'Done.'}")
+        if kind == "discuss":
+            buttons.release(key)  # either parent can tap it, any number of times
+            sessions.set(chat, user, p["session"], now)
+            return Tap(say="Go ahead, I'm listening.")
+    except HomeOSError as e:
+        buttons.release(key)
+        return Tap(toast=str(e)[:190], alert=True)
+    buttons.done(key)
+    return Tap(toast="That button expired")

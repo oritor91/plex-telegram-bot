@@ -1,19 +1,22 @@
-"""The Telegram bot: a thin, whitelisted remote for the scout.
+"""The Telegram bot: a thin, whitelisted remote for the scout, and a front door to Home OS's Ask.
 
 Send it a t.me link (one per line) or forward a video, and it shows what it understood
 with Download / Follow buttons. /new /search /follow /queue /shows /notify /poll.
+Anything else said to it (in private, or with a mention / reply in the family group) goes to Ask.
 """
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
-import os
 import re
 import time
 
 from telegram import BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, Update
-from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler,
-                          filters)
+from telegram.ext import (Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, ContextTypes,
+                          MessageHandler, filters)
+
+from .home import Buttons, HomeOS, HomeOSError, Sessions, addressed, answer_parts, resolve_tap
 
 log = logging.getLogger("tgscout.bot")
 LINK = re.compile(r"https?://(?:t\.me|telegram\.me)/(?:(?P<c>c)/)?(?P<chat>[\w\d]+)/(?:\d+/)?(?P<msg>\d+)")
@@ -60,27 +63,63 @@ def _card(it: dict) -> tuple[str, Kb]:
 
 async def start_bot(sc) -> Application:
     s, cat = sc.s, sc.cat
-    app = Application.builder().token(s.bot_token).build()
-    allowed = set(s.allowed_users)
-    chat = None
-    if s.anthropic_key:
-        from .chat import Chat
-        chat = Chat(sc, s.anthropic_key)
+    homeos = HomeOS(s.homeos_url, s.api_token)
+    sessions, buttons = Sessions(), Buttons()
+
+    async def close_homeos(_app):
+        await homeos.close()
+
+    app = Application.builder().token(s.bot_token).post_shutdown(close_homeos).build()
 
     def guard(fn):
         async def inner(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             uid = update.effective_user.id if update.effective_user else None
-            if uid not in allowed:
+            profile = s.users.get(uid)
+            if not profile:
                 log.warning("refused user %s", uid)
                 if update.effective_message and update.effective_chat and update.effective_chat.type == "private":
                     await update.effective_message.reply_text(f"Not allowed. Your id is {uid}.")
                 return
+            ctx.user_data["profile"] = profile
             try:
                 await fn(update, ctx)
+            except HomeOSError as e:
+                await update.effective_message.reply_text(str(e))
             except Exception as e:  # noqa: BLE001
                 log.exception("bot handler failed")
                 await update.effective_message.reply_text(f"Something went wrong: {str(e)[:200]}")
         return inner
+
+    def keyboard(rows) -> Kb | None:
+        return Kb([[Btn(label, callback_data=f"h:{key}") for label, key in row] for row in rows]) if rows else None
+
+    async def send_answer(update: Update, profile: str, r: dict, session: str | None):
+        parts, rows = answer_parts(r, profile, session, buttons.put)
+        for i, part in enumerate(parts):
+            await update.effective_message.reply_text(part, reply_markup=keyboard(rows) if i == len(parts) - 1 else None)
+
+    async def ask_and_reply(update: Update, profile: str, text: str):
+        """Send `text` to Ask as `profile` in this chat's session and post the answer (Task 8 reuses it for voice)."""
+        cid, uid = update.effective_chat.id, update.effective_user.id
+        session = sessions.get(cid, uid, time.time())
+
+        async def typing():
+            while True:
+                try:
+                    await update.get_bot().send_chat_action(cid, "typing")
+                except Exception:  # noqa: BLE001  (best effort)
+                    pass
+                await asyncio.sleep(4.5)
+
+        ticker = asyncio.create_task(typing())
+        try:
+            r = await homeos.chat(profile, session, text)
+        finally:
+            ticker.cancel()
+        session = r.get("session") or session
+        if session:
+            sessions.set(cid, uid, session, time.time())
+        await send_answer(update, profile, r, session)
 
     async def send_cards(update: Update, items: list[dict], empty="Nothing found."):
         if not items:
@@ -108,56 +147,30 @@ async def start_bot(sc) -> Application:
 
     @guard
     async def on_text(update: Update, ctx):
-        text_in = update.message.text or ""
+        m = update.message
+        if not m:  # an edit of an earlier message: not a new question
+            return
+        reply = m.reply_to_message
+        text_in = addressed(m.text, update.effective_chat.type, update.effective_chat.id, s.family_chat,
+                            ctx.bot.username or "", bool(reply and reply.from_user and reply.from_user.id == ctx.bot.id))
+        if not text_in:
+            return
         items = await resolve_links(text_in)
         bare = re.findall(r"https?://t\.me/(?:s/)?([A-Za-z][\w]{3,})/?(?:\s|$)", text_in + " ")
         if bare and not items:
-            return await update.message.reply_text(
+            return await m.reply_text(
                 f"Watch @{bare[0]} for new shows and movies?",
                 reply_markup=Kb([[Btn("👁 Watch this channel", callback_data=f"wn:{bare[0]}")]]))
-        if not items and chat and text_in.strip() and not text_in.startswith("/"):
-            return await ask_claude(update, ctx, text_in)
-        if not items:
-            return await update.message.reply_text("Send me t.me links (one per line), forward a video, or try /new.")
-        await send_cards(update, items)
+        if items:
+            return await send_cards(update, items)
+        await ask_and_reply(update, ctx.user_data["profile"], text_in)
 
-    async def ask_claude(update: Update, ctx, text: str):
-        cid = update.effective_chat.id
-        await ctx.bot.send_chat_action(cid, "typing")
-
-        async def offer(name: str, i: dict) -> str:
-            if name == "show_queue":
-                await ctx.bot.send_message(cid, queue_text(), parse_mode="HTML", reply_markup=queue_kb())
-                return "Posted the queue with pause/resume/cancel buttons."
-            if name == "offer_downloads":
-                ids = [int(x) for x in i["item_ids"]][:10]
-                posted, skipped = [], []
-                for iid in ids:
-                    it = cat.item(iid)
-                    if not it or not it["title_key"]:
-                        skipped.append(iid)
-                        continue
-                    text_c, kb = _card(sc.view_item(it))
-                    await ctx.bot.send_message(cid, text_c, parse_mode="HTML", reply_markup=kb)
-                    posted.append(iid)
-                note = f"Posted {len(posted)} card(s) with Download buttons."
-                return note + (f" Not posted (unknown or not matched to a title): {skipped}." if skipped else "")
-            if name == "offer_follow":
-                t = cat.title(str(i["title_key"]))
-                if not t or t["kind"] != "show":
-                    raise ValueError("No show with that title_key")
-                any_item = cat.one("SELECT id FROM items WHERE title_key=? ORDER BY posted_at DESC LIMIT 1", t["title_key"])
-                if not any_item:
-                    raise ValueError("That show has no posts yet")
-                seasons = sorted({int(x) for x in i.get("seasons") or [] if 0 <= int(x) < 100})
-                label = f"☆ Follow {t['name']}" + (f" · season{'s' if len(seasons) > 1 else ''} {', '.join(map(str, seasons))}" if seasons else " · all seasons")
-                await ctx.bot.send_message(cid, label[2:] + "?", reply_markup=Kb([[Btn(label, callback_data=f"fz:{any_item['id']}:{','.join(map(str, seasons))}")]]))
-                return "Posted a Follow button."
-            raise ValueError(f"unknown offer {name}")
-
-        reply = await chat.ask(cid, text, offer)
-        if reply.strip():
-            await update.message.reply_text(reply[:4000])
+    @guard
+    async def cmd_help(update: Update, ctx):
+        await update.message.reply_text(
+            "Ask me anything about the home, in your own words.\n"
+            "Send t.me links (one per line) or forward a video to download it; /new /search /queue /follow.\n"
+            "/reset starts a new conversation.")
 
     @guard
     async def on_forward(update: Update, ctx):
@@ -214,16 +227,6 @@ async def start_bot(sc) -> Application:
         await update.message.reply_text(f"👁 Watching {ch['title']}. Reading its recent posts now; try /new in a minute.")
 
     # Night watch lives in Home OS: listen to the kids' rooms for a few hours while Ori is out (Home OS pushes alerts).
-    homeos = os.environ.get("HOMEOS_URL", "http://10.100.102.113:3100")
-
-    async def homeos_call(method: str, path: str, body: dict | None = None) -> dict:
-        import aiohttp
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as http:
-            async with http.request(method, homeos + path, json=body, headers={"x-profile": "ori"}) as r:
-                data = await r.json(content_type=None)
-                if r.status >= 400:
-                    raise RuntimeError(data.get("error") or f"Home OS said {r.status}")
-                return data
 
     def hm(ms) -> str:
         import datetime
@@ -232,6 +235,10 @@ async def start_bot(sc) -> Application:
     @guard
     async def cmd_nightwatch(update: Update, ctx):
         arg = " ".join(ctx.args).strip().lower()
+        profile = ctx.user_data["profile"]
+
+        async def homeos_call(method: str, path: str, body: dict | None = None) -> dict:
+            return await homeos.call(method, path, profile, body)
         if arg in ("off", "stop"):
             await homeos_call("DELETE", "/api/nightwatch")
             return await update.message.reply_text("🌙 Night watch is off.")
@@ -240,12 +247,12 @@ async def start_bot(sc) -> Application:
             return await update.message.reply_text(f"🌙 Watching until {hm(st['until'])}.")
         if arg in ("", "status", "?"):
             st = await homeos_call("GET", "/api/nightwatch")
-            if not st["armed"]:
+            if not st.get("armed"):
                 return await update.message.reply_text(
                     "🌙 Night watch is off.\n/nightwatch 3 — listen for 3 hours\n/nightwatch 23:30 — until a time\n/nightwatch +1 · /nightwatch off")
-            ups = [e for e in st["episodes"] if not st["since"] or e["start"] >= st["since"]]
+            ups = [e for e in st.get("episodes") or [] if not st.get("since") or e["start"] >= st["since"]]
             return await update.message.reply_text(
-                f"🌙 Watching until {hm(st['until'])}. " + (f"{len(ups)} wake-up(s) so far, {len(st['alerts'])} alert(s)." if ups else "All quiet so far."))
+                f"🌙 Watching until {hm(st['until'])}. " + (f"{len(ups)} wake-up(s) so far, {len(st.get('alerts') or [])} alert(s)." if ups else "All quiet so far."))
         body = {"until": arg} if re.fullmatch(r"\d{1,2}:\d{2}", arg) else {"hours": float(arg.rstrip("h"))} if re.fullmatch(r"\d+(\.\d+)?h?", arg) else None
         if body is None:
             return await update.message.reply_text("Usage: /nightwatch 3 (hours) · /nightwatch 23:30 · /nightwatch +1 · /nightwatch off")
@@ -382,6 +389,8 @@ async def start_bot(sc) -> Application:
     async def on_button(update: Update, ctx):
         qy = update.callback_query
         data = qy.data or ""
+        if data.startswith("h:"):
+            return await on_home_button(update, ctx, data[2:])
         if data == "q" or data[:3] in ("jp:", "jr:", "jc:", "ja:"):
             kind, _, arg = data.partition(":")
             if kind == "jp":
@@ -504,15 +513,52 @@ async def start_bot(sc) -> Application:
         except Exception:  # noqa: BLE001
             pass
 
+    async def on_home_button(update: Update, ctx, key: str):
+        qy = update.callback_query
+        tap = await resolve_tap(key, buttons, homeos, sessions, ctx.user_data["profile"],
+                                update.effective_chat.id, update.effective_user.id, time.time())
+        await qy.answer(tap.toast or None, show_alert=tap.alert)
+        if tap.drop_keyboard:
+            try:
+                await qy.edit_message_reply_markup(None)
+            except Exception:  # noqa: BLE001  (message too old / not modified)
+                pass
+        if tap.append and qy.message:
+            rest = [[b for b in row if b.callback_data != f"h:{key}"] for row in (qy.message.reply_markup.inline_keyboard
+                                                                              if qy.message.reply_markup else [])]
+            rest = [row for row in rest if row]
+            try:
+                await qy.edit_message_text(qy.message.text_html + html.escape(tap.append), parse_mode="HTML",
+                                           reply_markup=Kb(rest) if rest else None)
+            except Exception:  # noqa: BLE001  (message too old to edit: say it instead)
+                await update.effective_message.reply_text(tap.append.strip())
+        if tap.answer is not None:
+            await send_answer(update, ctx.user_data["profile"], tap.answer, tap.session)
+        if tap.say:
+            await update.effective_message.reply_text(tap.say)
+
+    async def on_my_member(update: Update, ctx):
+        """The bot was added to (or removed from) a chat. Groups other than the family group are left at once."""
+        cm = update.my_chat_member
+        chat = cm.chat
+        if chat.type not in ("group", "supergroup") or cm.new_chat_member.status not in ("member", "administrator"):
+            return
+        log.info("added to group %s (%s) by %s — set family_chat = %s in config.toml to keep it",
+                 chat.id, chat.title, cm.from_user.id if cm.from_user else "?", chat.id)
+        if chat.id != s.family_chat:
+            await ctx.bot.leave_chat(chat.id)
+
+    ori_id = next((u for u, p in s.users.items() if p == "ori"), next(iter(s.users), None))
+
     def on_event(kind: str, data: dict):
         if kind == "done" and s.announce_chat:
             name = data.get("title") or "New content"
             text = (f"📺 {name} S{(data.get('season') or 1):02}E{data['episode']:02} is in Plex"
                     if data.get("episode") is not None else f"🎥 {name} is in Plex")
             app.create_task(app.bot.send_message(s.announce_chat, text))
-        elif kind == "job" and data.get("state") == "failed" and allowed:
+        elif kind == "job" and data.get("state") == "failed" and ori_id:
             it = cat.item(data["item_id"]) or {}
-            app.create_task(app.bot.send_message(next(iter(allowed)),
+            app.create_task(app.bot.send_message(ori_id,
                                                  f"❌ Download failed: {it.get('raw_title') or it.get('file_name')}\n{data.get('error') or ''}"))
 
     app.add_handler(CommandHandler("new", cmd_new))
@@ -523,19 +569,21 @@ async def start_bot(sc) -> Application:
 
     @guard
     async def cmd_reset(update: Update, ctx):
-        if chat:
-            chat.reset(update.effective_chat.id)
-        await update.message.reply_text("Fresh start. Ask me anything about shows and movies.")
+        sessions.reset(update.effective_chat.id, update.effective_user.id)
+        await update.message.reply_text("New conversation.")
     app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("channels", cmd_channels))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("shows", cmd_shows))
     app.add_handler(CommandHandler("notify", cmd_notify))
     app.add_handler(CommandHandler("poll", cmd_poll))
-    app.add_handler(CommandHandler(["start", "help"], on_text))
+    app.add_handler(CommandHandler(["start", "help"], cmd_help))
+    app.add_handler(ChatMemberHandler(on_my_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(on_button))
-    app.add_handler(MessageHandler(filters.FORWARDED & (filters.VIDEO | filters.Document.ALL), on_forward))
-    app.add_handler(MessageHandler(filters.FORWARDED, on_forward_other))
+    # Forwards are for Scout only in private chat: in the family group they're just people sharing things.
+    private = filters.ChatType.PRIVATE
+    app.add_handler(MessageHandler(private & filters.FORWARDED & (filters.VIDEO | filters.Document.ALL), on_forward))
+    app.add_handler(MessageHandler(private & filters.FORWARDED, on_forward_other))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     sc.hub.listeners.append(on_event)
 
@@ -548,7 +596,7 @@ async def start_bot(sc) -> Application:
         BotCommand("channels", "Watched channels; browse and add yours"),
         BotCommand("watch", "Watch a channel: /watch @name"),
         BotCommand("nightwatch", "Listen to the kids while you're out: /nightwatch 3"),
-        BotCommand("reset", "Start a new chat with Claude"),
+        BotCommand("reset", "Start a new conversation"),
         BotCommand("shows", "Shows in the library"),
         BotCommand("notify", "Post a message to the channel"),
         BotCommand("poll", "Post a yes/no poll to the channel"),

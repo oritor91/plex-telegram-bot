@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 import socket
 
@@ -5,7 +6,8 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from tgscout.home import Buttons, HomeOS, HomeOSError, Sessions, addressed, proposal_rows, split_text
+from tgscout.home import (Buttons, HomeOS, HomeOSError, Sessions, addressed, answer_parts, proposal_rows, resolve_tap,
+                         split_text)
 
 
 def test_sessions_idle():
@@ -184,3 +186,117 @@ async def test_homeos_stt_body(fake_home):
     assert seen[0]["raw"] == b"OggS-bytes"
     assert seen[0]["headers"]["Content-Type"] == "audio/ogg"
     assert seen[0]["headers"]["x-profile"] == "ori"
+
+
+def test_proposal_rows_empty_summary():
+    _, rows = _rows([{"id": "p1"}, {"id": "p2", "summary": ""}])
+    assert [r[0][0] for r in rows[:2]] == ["Do it", "Do it"]
+
+
+def test_answer_parts_without_proposals():
+    b = Buttons()
+    assert answer_parts({}, "ori", "s1", b.put) == (["(no answer)"], None)
+    assert answer_parts({"text": "hi", "proposals": []}, "ori", "s1", b.put) == (["hi"], None)
+
+
+def test_answer_parts_with_proposals():
+    b = Buttons()
+    parts, rows = answer_parts({"text": "Shall I?", "proposals": [{"id": "p1", "summary": "Light on"}]}, "shir", "s9", b.put)
+    assert parts == ["Shall I?"]
+    payload = b.claim(rows[0][0][1])
+    assert payload["owner"] == "shir" and payload["session"] == "s9" and payload["ids"] == ["p1"]
+
+
+class FakeHome:
+    """Stands in for HomeOS: confirms only for the owner, like Home OS does."""
+
+    def __init__(self, owner="ori"):
+        self.owner = owner
+        self.calls: list[tuple] = []
+        self.gate: asyncio.Event | None = None
+
+    async def confirm(self, profile, session, approved):
+        self.calls.append(("confirm", profile, session, approved))
+        if self.gate:
+            await self.gate.wait()
+        if profile != self.owner:
+            raise HomeOSError("That conversation is gone")
+        return {"session": session, "text": "Done, the light is on.", "proposals": []}
+
+    async def action(self, profile, action):
+        self.calls.append(("action", profile, action))
+        return "AC is off"
+
+
+def _ask_buttons(n=2):
+    b = Buttons()
+    rows = proposal_rows([{"id": f"p{i}", "summary": f"S{i}"} for i in range(n)], "ori", "s1", b.put)
+    return b, [k for row in rows for _, k in row]
+
+
+async def test_tap_right_person_retires_whole_message():
+    b, keys = _ask_buttons()
+    home, sessions = FakeHome(), Sessions()
+    tap = await resolve_tap(keys[0], b, home, sessions, "ori", -9, 1, 100)
+    assert home.calls == [("confirm", "ori", "s1", ["p0"])]
+    assert tap.drop_keyboard and tap.answer["text"] == "Done, the light is on." and not tap.alert
+    assert sessions.get(-9, 1, 101) == "s1"
+    for k in keys:  # every sibling is used up
+        assert b.claim(k) is None and b.answered(k)
+    assert (await resolve_tap(keys[-1], b, home, sessions, "ori", -9, 1, 102)).toast == "Already answered"
+
+
+async def test_tap_wrong_person_releases():
+    b, keys = _ask_buttons()
+    home, sessions = FakeHome(), Sessions()
+    tap = await resolve_tap(keys[0], b, home, sessions, "shir", -9, 2, 100)
+    assert tap.alert and tap.toast == "That conversation is gone"
+    assert not tap.drop_keyboard and tap.answer is None
+    assert sessions.get(-9, 2, 101) is None
+    # the owner can still use it
+    tap = await resolve_tap(keys[0], b, home, sessions, "ori", -9, 1, 102)
+    assert tap.drop_keyboard and not tap.alert
+
+
+async def test_tap_double_tap_while_in_flight():
+    b, keys = _ask_buttons(1)
+    home = FakeHome()
+    home.gate = asyncio.Event()
+    first = asyncio.create_task(resolve_tap(keys[0], b, home, Sessions(), "ori", 5, 1, 100))
+    await asyncio.sleep(0)
+    second = await resolve_tap(keys[0], b, home, Sessions(), "ori", 5, 1, 100)
+    assert second.toast == "Already answered" and second.answer is None
+    home.gate.set()
+    assert (await first).drop_keyboard
+    assert len(home.calls) == 1
+
+
+async def test_tap_expired_key():
+    b = Buttons(cap=1)
+    old = b.put({"k": "ask", "session": "s1", "ids": []})
+    b.put({"k": "ask", "session": "s2", "ids": []})  # pushes the first out
+    home = FakeHome()
+    for key in (old, "nosuchky"):
+        tap = await resolve_tap(key, b, home, Sessions(), "ori", 5, 1, 100)
+        assert tap.toast == "That button expired" and tap.answer is None
+    assert home.calls == []
+
+
+async def test_tap_act_appends_name():
+    b = Buttons()
+    k = b.put({"k": "act", "action": "ac_off"})
+    home = FakeHome()
+    tap = await resolve_tap(k, b, home, Sessions(), "shir", -9, 2, 100)
+    assert home.calls == [("action", "shir", "ac_off")]
+    assert tap.append == "\n— Shir: AC is off"
+    assert b.claim(k) is None
+
+
+async def test_tap_discuss_stays_open():
+    b = Buttons()
+    k = b.put({"k": "discuss", "session": "s7"})
+    sessions = Sessions()
+    for user in (1, 2):
+        tap = await resolve_tap(k, b, FakeHome(), sessions, "ori", -9, user, 100)
+        assert tap.say == "Go ahead, I'm listening."
+        assert sessions.get(-9, user, 101) == "s7"
