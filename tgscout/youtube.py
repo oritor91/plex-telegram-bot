@@ -136,7 +136,7 @@ class YouTubeSync:
         await guarded(self._clear_incoming, vid)  # leftovers of a killed run must never be mistaken for the result
         out = self.s.incoming / f"yt-{vid}.mp4"
         rc, _out, err = await self.run(
-            [self.ytdlp, "-f", "bv*[height<=1080]+ba/b[height<=1080]", "--merge-output-format", "mp4",
+            [self.ytdlp, "-f", "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]", "--merge-output-format", "mp4",
              "--remux-video", "mp4", "--ffmpeg-location", FFMPEG, "--no-playlist", "--no-progress", *self.js,
              "-o", str(self.s.incoming / f"yt-{vid}.%(ext)s"), f"https://www.youtube.com/watch?v={vid}"], DL_TIMEOUT)
         if rc != 0:

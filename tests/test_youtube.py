@@ -229,3 +229,17 @@ async def test_run_cmd_timeout_kills_children(tmp_path):
     time.sleep(0.2)
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+async def test_download_prefers_h264_aac(env):
+    s, _ = env
+    seen = []
+    base = FakeRun(s.incoming)
+
+    async def run(args, timeout):
+        seen.append(args)
+        return await base(args, timeout)
+    await YouTubeSync(s, run=run).sync(SRC)
+    fmt = [a for a in seen if "--flat-playlist" not in a][0]
+    fmt = fmt[fmt.index("-f") + 1]
+    assert fmt.startswith("bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/")
