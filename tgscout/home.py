@@ -216,6 +216,31 @@ def proposal_rows(proposals: list[dict], owner: str, session: str, put) -> list[
     return rows
 
 
+def alert_rows(buttons, put) -> list[list[tuple[str, str]]] | None:
+    """Button rows of (label, key) for a Home OS alert: [[{label, action}]]. A discuss:<session> action
+    switches the tapper's Ask session; every other action is run in Home OS as the tapper. Raises ValueError."""
+    if buttons is None:
+        return None
+    if not isinstance(buttons, list):
+        raise ValueError("buttons must be a list of rows")
+    rows = []
+    for row in buttons:
+        if not isinstance(row, list):
+            raise ValueError("buttons must be a list of rows")
+        out = []
+        for b in row:
+            label, action = (b.get("label"), b.get("action")) if isinstance(b, dict) else (None, None)
+            if not (isinstance(label, str) and label and isinstance(action, str) and action):
+                raise ValueError("each button needs a label and an action")
+            if action.startswith("discuss:"):
+                payload = {"k": "discuss", "session": action[len("discuss:"):]}
+            else:
+                payload = {"k": "act", "action": action}
+            out.append((label, put(payload)))
+        rows.append(out)
+    return rows or None
+
+
 def answer_parts(r: dict, profile: str, session: str | None, put) -> tuple[list[str], list[list[tuple[str, str]]] | None]:
     """A Home OS reply as message parts, plus proposal button rows for the last part (None without proposals)."""
     parts = split_text(r.get("text") or "")

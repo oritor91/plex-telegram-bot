@@ -57,6 +57,7 @@ class Scout:
         self.watched: set[int] = set()
         self.started = time.time()
         self.drive_error: str | None = None
+        self.notify_hook = None  # async (to, text, buttons) -> None; the bot sets it. Raises LookupError for "no such chat"
 
     # --- telegram -------------------------------------------------------------------
     async def _open_stream(self, item: dict, offset: int):
@@ -346,6 +347,26 @@ def make_app(sc: Scout) -> web.Application:
         return J({"ok": True, "authorized": await sc.client.is_user_authorized(), "uptime": int(time.time() - sc.started),
                   "channels": len(sc.watched), "paused": sc.dl.paused_reason, "drive_error": sc.drive_error or (f"media drive not responding ({drive.hung()} calls hung)" if drive.hung() else None),
                   "queue": cat.one("SELECT COUNT(*) n FROM jobs WHERE state IN ('queued','running')")["n"]})
+
+    @r.post("/notify")
+    async def notify(req):
+        body = await req.json()
+        if not isinstance(body, dict):
+            raise ValueError("expected a JSON object")
+        to, text, buttons = body.get("to"), body.get("text"), body.get("buttons")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text is required")
+        if not isinstance(to, str) or not to:
+            raise ValueError("to is required")
+        if buttons is not None and not isinstance(buttons, list):
+            raise ValueError("buttons must be a list of rows")
+        if sc.notify_hook is None:
+            return J({"error": "the bot isn't running"}, status=409)
+        try:
+            await sc.notify_hook(to, text, buttons)
+        except LookupError as e:
+            return J({"error": str(e)}, status=409)
+        return J({"ok": True})
 
     @r.get("/new")
     async def new(req):

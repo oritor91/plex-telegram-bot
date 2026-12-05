@@ -417,3 +417,27 @@ async def test_reset_during_a_confirm_wins():
     home.gate.set()
     assert (await tap).drop_keyboard
     assert sessions.get(5, 1, 101) is None
+
+
+def test_alert_rows_build_payloads():
+    from tgscout.home import alert_rows
+    b = Buttons()
+    rows = alert_rows([[{"label": "Fix", "action": "fix:s1:p1"}, {"label": "Talk", "action": "discuss:s1"}],
+                       [{"label": "Stop", "action": "nw:off"}]], b.put)
+    assert [[l for l, _ in r] for r in rows] == [["Fix", "Talk"], ["Stop"]]
+    assert b.claim(rows[0][0][1]) == {"k": "act", "action": "fix:s1:p1"}
+    assert b.claim(rows[0][1][1]) == {"k": "discuss", "session": "s1"}
+    assert b.claim(rows[1][0][1]) == {"k": "act", "action": "nw:off"}
+
+
+def test_alert_rows_none_is_no_buttons():
+    from tgscout.home import alert_rows
+    assert alert_rows(None, Buttons().put) is None
+
+
+@pytest.mark.parametrize("bad", ["x", {"a": 1}, [["x"]], [[{"action": "nw:off"}]], [[{"label": "A"}]],
+                                 [[{"label": "", "action": "nw:off"}]], [{"label": "A", "action": "a"}]])
+def test_alert_rows_rejects_malformed(bad):
+    from tgscout.home import alert_rows
+    with pytest.raises(ValueError):
+        alert_rows(bad, Buttons().put)

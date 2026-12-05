@@ -16,7 +16,7 @@ from telegram import BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMark
 from telegram.ext import (Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
-from .home import Ack, Buttons, HomeOS, HomeOSError, Sessions, addressed, answer_parts, ask_turn, resolve_tap
+from .home import Ack, Buttons, HomeOS, HomeOSError, Sessions, addressed, alert_rows, answer_parts, ask_turn, resolve_tap
 
 log = logging.getLogger("tgscout.bot")
 LINK = re.compile(r"https?://(?:t\.me|telegram\.me)/(?:(?P<c>c)/)?(?P<chat>[\w\d]+)/(?:\d+/)?(?P<msg>\d+)")
@@ -564,6 +564,14 @@ async def start_bot(sc) -> Application:
             it = cat.item(data["item_id"]) or {}
             app.create_task(app.bot.send_message(ori_id,
                                                  f"❌ Download failed: {it.get('raw_title') or it.get('file_name')}\n{data.get('error') or ''}"))
+
+    async def notify_hook(to: str, text: str, rows) -> None:
+        """Home OS alert -> the family group, or one person's private chat (their Telegram id is their chat id)."""
+        chat = s.family_chat if to == "family" else next((u for u, p in s.users.items() if p == to), 0)
+        if not chat:
+            raise LookupError("no family group set" if to == "family" else f"no Telegram user for {to}")
+        await app.bot.send_message(chat, text, reply_markup=keyboard(alert_rows(rows, buttons.put)))
+    sc.notify_hook = notify_hook
 
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("search", cmd_search))

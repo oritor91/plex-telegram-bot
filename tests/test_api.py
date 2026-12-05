@@ -205,3 +205,46 @@ async def test_skip_finds_title_by_tmdb_id_in_folder(scout):
     r = await (await c.post("/titles-skip", json={"folder": "shows/Fauda (2015) {tmdb-76773}", "episodes": [[5, 1]], "skip": True}, headers=H)).json()
     assert r == {"title": "fauda", "episodes": 1}
     await c.close()
+
+
+async def test_notify_requires_token(scout):
+    c = await client_for(scout)
+    assert (await c.post("/notify", json={"to": "family", "text": "x"})).status == 401
+    await c.close()
+
+
+async def test_notify_needs_hook(scout):
+    c = await client_for(scout)
+    r = await c.post("/notify", json={"to": "family", "text": "x"}, headers={"Authorization": "Bearer tok"})
+    assert r.status == 409 and "error" in await r.json()
+    await c.close()
+
+
+async def test_notify_calls_hook(scout):
+    calls = []
+
+    async def fake(to, text, buttons):
+        calls.append((to, text, buttons))
+
+    scout.notify_hook = fake
+    c = await client_for(scout)
+    H = {"Authorization": "Bearer tok"}
+    btns = [[{"label": "Stop", "action": "nw:off"}]]
+    r = await c.post("/notify", json={"to": "family", "text": "x", "buttons": btns}, headers=H)
+    assert r.status == 200 and await r.json() == {"ok": True}
+    assert calls == [("family", "x", btns)]
+    assert (await c.post("/notify", json={"to": "family"}, headers=H)).status == 400
+    assert (await c.post("/notify", json={"text": "x"}, headers=H)).status == 400
+    assert (await c.post("/notify", json={"to": "family", "text": "x", "buttons": "no"}, headers=H)).status == 400
+    await c.close()
+
+
+async def test_notify_unknown_chat_is_409(scout):
+    async def nobody(to, text, buttons):
+        raise LookupError("no chat for shir")
+
+    scout.notify_hook = nobody
+    c = await client_for(scout)
+    r = await c.post("/notify", json={"to": "shir", "text": "x"}, headers={"Authorization": "Bearer tok"})
+    assert r.status == 409 and (await r.json())["error"] == "no chat for shir"
+    await c.close()
