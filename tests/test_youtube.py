@@ -181,3 +181,51 @@ async def test_list_videos_uses_flat_playlist(env):
         return 0, json.dumps({"entries": LISTING[:1]}), ""
     assert await YouTubeSync(s, run=run).list_videos(SRC) == [{"id": "ep1", "title": PAW, "duration": 1405}]
     assert "--flat-playlist" in seen[0] and seen[0][-1] == "u"
+
+
+# --- review fixes -----------------------------------------------------------------------------
+async def test_download_passes_ffmpeg_location(env):
+    s, _ = env
+    seen = []
+    base = FakeRun(s.incoming)
+
+    async def run(args, timeout):
+        seen.append(args)
+        return await base(args, timeout)
+    await YouTubeSync(s, run=run).sync(SRC)
+    dl = [a for a in seen if "--flat-playlist" not in a][0]
+    assert dl[dl.index("--ffmpeg-location") + 1] == youtube.FFMPEG
+
+
+async def test_leftover_stream_files_never_reach_library(env):
+    s, root = env
+    s.incoming.mkdir(parents=True)
+    (s.incoming / "yt-ep1.f137.mp4").write_bytes(b"silent video stream")
+    (s.incoming / "yt-ep1.temp.mp4").write_bytes(b"half merge")
+    placed = await YouTubeSync(s, run=FakeRun(s.incoming)).sync(SRC)
+    assert placed[0].read_bytes() == b"video" and placed[0].suffix == ".mp4"
+    assert not list(s.incoming.glob("yt-ep1*"))
+
+
+async def test_update_installs_default_extras(env):
+    s, _ = env
+    seen = []
+
+    async def run(args, timeout):
+        seen.append(args)
+        return 0, "", ""
+    await YouTubeSync(s, run=run).update()
+    assert "yt-dlp[default]" in seen[0]
+
+
+async def test_run_cmd_timeout_kills_children(tmp_path):
+    import os
+    import time
+    pidfile = tmp_path / "child.pid"
+    t0 = time.monotonic()
+    rc, _out, _err = await youtube.run_cmd(["/bin/sh", "-c", f"sleep 30 & echo $! > {pidfile}; wait"], 0.5)
+    assert rc == -9 and time.monotonic() - t0 < 5
+    pid = int(pidfile.read_text())
+    time.sleep(0.2)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)

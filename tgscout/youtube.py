@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("tgscout.youtube")
 NODE = "/opt/homebrew/bin/node"
+FFMPEG = "/opt/homebrew/bin/ffmpeg"  # launchd's PATH has no /opt/homebrew/bin: without it streams aren't merged
 LIST_TIMEOUT = 300
 DL_TIMEOUT = 3600
 
@@ -58,13 +60,20 @@ Runner = Callable[[list[str], float], Awaitable[tuple[int, str, str]]]
 
 
 async def run_cmd(args: list[str], timeout: float) -> tuple[int, str, str]:
-    """Run a command in its own process; kill it if it runs past `timeout`."""
-    proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    """Run a command in its own process group; on timeout kill the whole group (yt-dlp's ffmpeg/node too)."""
+    proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                                                start_new_session=True)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), 30)
+        except asyncio.TimeoutError:
+            log.error("youtube: %s didn't exit after kill", args[0])
         return -9, "", f"timed out after {timeout:.0f}s"
     return proc.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace")
 
@@ -124,25 +133,32 @@ class YouTubeSync:
 
     async def _download(self, vid: str, show_dir: Path, show: str, season: int, episode: int) -> Path | None:
         await guarded(os.makedirs, self.s.incoming, 0o755, True)
+        await guarded(self._clear_incoming, vid)  # leftovers of a killed run must never be mistaken for the result
+        out = self.s.incoming / f"yt-{vid}.mp4"
         rc, _out, err = await self.run(
             [self.ytdlp, "-f", "bv*[height<=1080]+ba/b[height<=1080]", "--merge-output-format", "mp4",
-             "--no-playlist", "--no-progress", *self.js, "-o", str(self.s.incoming / f"yt-{vid}.%(ext)s"),
-             f"https://www.youtube.com/watch?v={vid}"], DL_TIMEOUT)
+             "--remux-video", "mp4", "--ffmpeg-location", FFMPEG, "--no-playlist", "--no-progress", *self.js,
+             "-o", str(self.s.incoming / f"yt-{vid}.%(ext)s"), f"https://www.youtube.com/watch?v={vid}"], DL_TIMEOUT)
         if rc != 0:
             log.error("youtube: download of %s failed (%s): %s", vid, rc, err.strip()[-300:])
+            await guarded(self._clear_incoming, vid)
             return None
-        files = [p for p in await guarded(lambda: list(self.s.incoming.glob(f"yt-{vid}.*")))
-                 if p.suffix not in (".part", ".ytdl")]
-        if not files:
-            log.error("youtube: %s downloaded but no file found", vid)
+        if not await guarded(out.is_file):
+            log.error("youtube: %s finished but %s is missing", vid, out.name)
+            await guarded(self._clear_incoming, vid)
             return None
-        dest = dest_path(show_dir, show, season, episode, files[0].suffix.lstrip("."))
+        dest = dest_path(show_dir, show, season, episode, "mp4")
         await guarded(os.makedirs, dest.parent, 0o755, True)
-        await guarded(shutil.move, str(files[0]), str(dest), timeout=600)
+        await guarded(shutil.move, str(out), str(dest), timeout=600)
+        await guarded(self._clear_incoming, vid)
         return dest
 
+    def _clear_incoming(self, vid: str) -> None:
+        for p in self.s.incoming.glob(f"yt-{vid}.*"):
+            p.unlink(missing_ok=True)
+
     async def update(self) -> None:
-        rc, _out, err = await self.run([sys.executable, "-m", "pip", "install", "-q", "-U", "yt-dlp"], 600)
+        rc, _out, err = await self.run([sys.executable, "-m", "pip", "install", "-q", "-U", "yt-dlp[default]"], 600)
         if rc != 0:
             log.warning("youtube: yt-dlp update failed: %s", err.strip()[-300:])
 
