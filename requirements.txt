@@ -4,3 +4,4 @@ python-telegram-bot>=22
 aiohttp>=3.9
 rapidfuzz>=3
 anthropic>=2.8
+yt-dlp

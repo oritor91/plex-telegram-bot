@@ -19,6 +19,7 @@ from .catalog import Catalog
 from .client import is_media, item_from_message, make_client
 from .config import Settings
 from . import drive
+from .youtube import YouTubeSync
 from .download import Downloader, destination, episodes_on_disk, guarded, DriveStuck
 from .match import Matcher
 
@@ -319,6 +320,8 @@ class Scout:
         for t in self.cat.followed():
             await self.gap_fill(t["title_key"])
         self.dl.start()
+        if self.s.youtube:  # kids library: daily full episodes from YouTube channels
+            self.youtube_task = asyncio.create_task(YouTubeSync(self.s).loop())
 
 
 # --- HTTP API ---------------------------------------------------------------------------
