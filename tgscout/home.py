@@ -60,7 +60,8 @@ class HomeOS:
                                    json={"session": session, "approved": approved})
 
     async def action(self, profile: str, action: str) -> str:
-        r = await self._request("POST", "/api/telegram/agent/action", profile, json={"action": action})
+        r = await self._request("POST", "/api/telegram/agent/action", profile, timeout=120,
+                                json={"action": action})
         return r.get("text", "")
 
     async def stt(self, profile: str, audio: bytes) -> str:
@@ -302,6 +303,9 @@ async def resolve_tap(key: str, buttons: Buttons, homeos: HomeOS, sessions: Sess
             return Tap(say="Go ahead, I'm listening.")
     except HomeOSError as e:
         buttons.release(key)
+        owner = p.get("owner")
+        if kind == "ask" and owner and owner != profile:
+            return Tap(toast=f"Only {owner.capitalize()} can answer this", alert=True)
         return Tap(toast=str(e)[:190], alert=True)
     buttons.done(key)
     return Tap(toast="That button expired")

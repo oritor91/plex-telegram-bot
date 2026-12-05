@@ -28,7 +28,7 @@ async def cmd_login(s):
     await c.start()  # prompts for phone, code, 2FA password
     me = await c.get_me()
     print(f"Logged in as {me.first_name} (id {me.id}). Session: {s.session_path}.session")
-    print(f"Tip: add {me.id} to allowed_users in {config.HOME / 'config.toml'}")
+    print(f'Tip: add "{me.id}" = "<ori or shir>" under [users] in {config.HOME / "config.toml"}')
     await c.disconnect()
 
 

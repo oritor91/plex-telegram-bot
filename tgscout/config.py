@@ -15,7 +15,11 @@ HOME = Path(os.environ.get("TGSCOUT_HOME", Path.home() / "Library/Application Su
 DEFAULT_TOML = """\
 # Telegram Scout settings. Secrets go in secrets.env next to this file, not here.
 
-# Telegram user ids allowed to use the bot (find yours by messaging @userinfobot).
+# Who may use the bot is set in the [users] table (Telegram id -> Home OS profile), e.g.
+#   [users]
+#   "123456789" = "ori"
+#   "987654321" = "shir"
+# Find an id by messaging @userinfobot. allowed_users is the legacy list: every id in it acts as Ori only.
 allowed_users = []
 
 # The family group chat id (0 = none).

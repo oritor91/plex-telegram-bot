@@ -250,7 +250,7 @@ async def test_tap_wrong_person_releases():
     b, keys = _ask_buttons()
     home, sessions = FakeHome(), Sessions()
     tap = await resolve_tap(keys[0], b, home, sessions, "shir", -9, 2, 100)
-    assert tap.alert and tap.toast == "That conversation is gone"
+    assert tap.alert and tap.toast == "Only Ori can answer this"
     assert not tap.drop_keyboard and tap.answer is None
     assert sessions.get(-9, 2, 101) is None
     # the owner can still use it
@@ -334,7 +334,7 @@ async def test_ack_slow_outcome_answers_early_then_needs_a_message():
     assert a.got == [("Working…", False)]  # answered while Home OS is still thinking
     home.gate.set()
     tap = await task
-    assert tap.alert and tap.toast == "That conversation is gone"
+    assert tap.alert and tap.toast == "Only Ori can answer this"
     assert not await ack.finish(tap.toast, tap.alert)  # the bot must send it as a message
     assert a.got == [("Working…", False)]
 
@@ -452,3 +452,16 @@ def test_voice_verdict():
     assert voice_verdict(121, "private", 5, fam, False) == "too_long"
     assert voice_verdict(120, "private", 5, fam, False) == "transcribe"
     assert voice_verdict(500, "supergroup", fam, fam, False) == "ignore"
+
+
+async def test_homeos_action_waits_up_to_two_minutes():
+    seen = {}
+
+    async def fake_request(self, method, path, profile, **kw):
+        seen.update(kw)
+        return {"text": "ok"}
+
+    h = HomeOS("http://x", "t")
+    h._request = fake_request.__get__(h)
+    assert await h.action("ori", "fix:1") == "ok"
+    assert seen["timeout"] == 120
