@@ -16,7 +16,7 @@ from telegram import BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMark
 from telegram.ext import (Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
-from .home import Ack, Buttons, HomeOS, HomeOSError, Sessions, addressed, answer_parts, resolve_tap
+from .home import Ack, Buttons, HomeOS, HomeOSError, Sessions, addressed, answer_parts, ask_turn, resolve_tap
 
 log = logging.getLogger("tgscout.bot")
 LINK = re.compile(r"https?://(?:t\.me|telegram\.me)/(?:(?P<c>c)/)?(?P<chat>[\w\d]+)/(?:\d+/)?(?P<msg>\d+)")
@@ -102,7 +102,6 @@ async def start_bot(sc) -> Application:
     async def ask_and_reply(update: Update, profile: str, text: str):
         """Send `text` to Ask as `profile` in this chat's session and post the answer (Task 8 reuses it for voice)."""
         cid, uid = update.effective_chat.id, update.effective_user.id
-        session = sessions.get(cid, uid, time.time())
 
         async def typing():
             while True:
@@ -114,12 +113,9 @@ async def start_bot(sc) -> Application:
 
         ticker = asyncio.create_task(typing())
         try:
-            r = await homeos.chat(profile, session, text)
+            r, session = await ask_turn(sessions, homeos, profile, cid, uid, text)
         finally:
             ticker.cancel()
-        session = r.get("session") or session
-        if session:
-            sessions.set(cid, uid, session, time.time())
         await send_answer(update, profile, r, session)
 
     async def send_cards(update: Update, items: list[dict], empty="Nothing found."):

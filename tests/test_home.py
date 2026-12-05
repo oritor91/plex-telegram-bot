@@ -6,8 +6,8 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from tgscout.home import (Ack, Buttons, HomeOS, HomeOSError, Sessions, addressed, answer_parts, proposal_rows, resolve_tap,
-                         split_text)
+from tgscout.home import (Ack, Buttons, HomeOS, HomeOSError, Sessions, addressed, answer_parts, ask_turn, proposal_rows,
+                         resolve_tap, split_text)
 
 
 def test_sessions_idle():
@@ -343,3 +343,77 @@ async def test_ack_failed_answer_reports_false():
     ack = Ack(Answers(fail=True), after=10)
     ack.start()
     assert not await ack.finish("x")
+
+
+class ChatHome:
+    """Fake Home OS chat: a new session when none is given; each call waits for its own gate."""
+
+    def __init__(self):
+        self.calls: list[tuple] = []
+        self.gates: list[asyncio.Event] = []
+        self.n = 0
+
+    async def chat(self, profile, session, text):
+        self.calls.append((session, text))
+        gate = asyncio.Event()
+        self.gates.append(gate)
+        await gate.wait()
+        if session is None:
+            self.n += 1
+            session = f"s{self.n}"
+        return {"session": session, "text": f"re: {text}", "proposals": []}
+
+
+async def _until(cond):
+    for _ in range(100):
+        if cond():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("never happened")
+
+
+async def test_ask_turns_in_a_row_share_the_session():
+    home, sessions = ChatHome(), Sessions()
+    first = asyncio.create_task(ask_turn(sessions, home, "ori", 5, 1, "one", clock=lambda: 100))
+    second = asyncio.create_task(ask_turn(sessions, home, "ori", 5, 1, "two", clock=lambda: 100))
+    await _until(lambda: home.gates)
+    assert home.calls == [(None, "one")]  # the second waits for the first
+    home.gates[0].set()
+    await _until(lambda: len(home.gates) == 2)
+    assert home.calls[1] == ("s1", "two")
+    home.gates[1].set()
+    assert (await first)[1] == "s1" and (await second)[1] == "s1"
+    assert sessions.get(5, 1, 101) == "s1"
+
+
+async def test_reset_during_a_turn_wins():
+    home, sessions = ChatHome(), Sessions()
+    sessions.set(5, 1, "old", 100)
+    turn = asyncio.create_task(ask_turn(sessions, home, "ori", 5, 1, "hi", clock=lambda: 100))
+    await _until(lambda: home.gates)
+    sessions.reset(5, 1)  # /reset while Home OS is still answering
+    home.gates[0].set()
+    await turn
+    assert sessions.get(5, 1, 101) is None
+
+
+async def test_other_people_are_not_held_up():
+    home, sessions = ChatHome(), Sessions()
+    turns = [asyncio.create_task(ask_turn(sessions, home, "ori", 5, 1, "slow", clock=lambda: 100)),
+             asyncio.create_task(ask_turn(sessions, home, "shir", 5, 2, "quick", clock=lambda: 100))]
+    await _until(lambda: len(home.gates) == 2)  # both in flight at once
+    for g in home.gates:
+        g.set()
+    await asyncio.gather(*turns)
+
+
+async def test_reset_during_a_confirm_wins():
+    b, keys = _ask_buttons(1)
+    home, sessions = FakeHome(), Sessions()
+    home.gate = asyncio.Event()
+    tap = asyncio.create_task(resolve_tap(keys[0], b, home, sessions, "ori", 5, 1, 100))
+    await _until(lambda: home.calls)
+    sessions.reset(5, 1)
+    home.gate.set()
+    assert (await tap).drop_keyboard
+    assert sessions.get(5, 1, 101) is None

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
@@ -68,11 +69,22 @@ class HomeOS:
 
 
 class Sessions:
-    """One Ask session per (chat, user), forgotten after `idle` seconds of silence."""
+    """One Ask session per (chat, user), forgotten after `idle` seconds of silence.
+
+    Updates run concurrently, so a person's Ask turns in a chat are serialised with lock(), and reset()
+    bumps a generation: a set() made for an older generation (a call that was in flight) is dropped."""
 
     def __init__(self, idle: float = 45 * 60):
         self.idle = idle
         self._s: dict[tuple[int, int], tuple[str, float]] = {}
+        self._gen: dict[tuple[int, int], int] = {}
+        self._locks: dict[tuple[int, int], asyncio.Lock] = {}
+
+    def lock(self, chat: int, user: int) -> asyncio.Lock:
+        return self._locks.setdefault((chat, user), asyncio.Lock())
+
+    def generation(self, chat: int, user: int) -> int:
+        return self._gen.get((chat, user), 0)
 
     def get(self, chat: int, user: int, now: float) -> str | None:
         hit = self._s.get((chat, user))
@@ -84,11 +96,27 @@ class Sessions:
             return None
         return session
 
-    def set(self, chat: int, user: int, session: str, now: float) -> None:
+    def set(self, chat: int, user: int, session: str, now: float, gen: int | None = None) -> None:
+        if gen is not None and gen != self.generation(chat, user):
+            return  # reset (or switched) while this turn was in flight
         self._s[(chat, user)] = (session, now)
 
     def reset(self, chat: int, user: int) -> None:
         self._s.pop((chat, user), None)
+        self._gen[(chat, user)] = self.generation(chat, user) + 1
+
+
+async def ask_turn(sessions: Sessions, homeos: "HomeOS", profile: str, chat: int, user: int, text: str,
+                   clock=time.time) -> tuple[dict, str | None]:
+    """One Ask turn: this person's turns in this chat run one after another, each continuing the last one's session."""
+    async with sessions.lock(chat, user):
+        gen = sessions.generation(chat, user)
+        session = sessions.get(chat, user, clock())
+        r = await homeos.chat(profile, session, text)
+        session = r.get("session") or session
+        if session:
+            sessions.set(chat, user, session, clock(), gen)
+        return r, session
 
 
 class Buttons:
@@ -218,11 +246,13 @@ async def resolve_tap(key: str, buttons: Buttons, homeos: HomeOS, sessions: Sess
     kind = p.get("k")
     try:
         if kind == "ask":
-            r = await homeos.confirm(profile, p["session"], p["ids"])
-            for k in {key, *(p.get("group") or [])}:
-                buttons.done(k)
-            session = r.get("session") or p["session"]
-            sessions.set(chat, user, session, now)
+            async with sessions.lock(chat, user):
+                gen = sessions.generation(chat, user)
+                r = await homeos.confirm(profile, p["session"], p["ids"])
+                for k in {key, *(p.get("group") or [])}:
+                    buttons.done(k)
+                session = r.get("session") or p["session"]
+                sessions.set(chat, user, session, now, gen)
             return Tap(drop_keyboard=True, answer=r, session=session)
         if kind == "act":
             text = await homeos.action(profile, p["action"])
@@ -230,6 +260,7 @@ async def resolve_tap(key: str, buttons: Buttons, homeos: HomeOS, sessions: Sess
             return Tap(append=f"\n— {profile.capitalize()}: {text or 'Done.'}")
         if kind == "discuss":
             buttons.release(key)  # either parent can tap it, any number of times
+            sessions.reset(chat, user)  # a switch: a turn still in flight must not put its session back
             sessions.set(chat, user, p["session"], now)
             return Tap(say="Go ahead, I'm listening.")
     except HomeOSError as e:
