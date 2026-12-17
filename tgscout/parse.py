@@ -27,6 +27,7 @@ class Parsed:
     dubbed: bool = False  # מדובב
     ext: str | None = None
     tags: list[str] = field(default_factory=list)
+    alt_title: str = ""  # the caption's title when the file name's differs: tried when the file name's doesn't match
 
     @property
     def kind(self) -> str:
@@ -209,6 +210,9 @@ def parse(file_name: str | None, caption: str | None = None) -> Parsed:
 
     if not _usable(from_file.title):
         from_file.title = from_cap.title if _usable(from_cap.title) else ""
+    elif _usable(from_cap.title) and title_key(from_cap.title) != title_key(from_file.title):
+        # Uploaders rename files to junk ("6_c4748edb", "direct_1797172195.variant-1") while the caption stays clean.
+        from_file.alt_title = from_cap.title
     result = _merge(from_file, from_cap)
     if result.episode is not None and result.season is None:
         result.season = 1

@@ -136,7 +136,12 @@ class Matcher:
                     self.cat.put_alias(title_key(p.title), t["title_key"])
                     return t
             return None
-        return await self._resolve_one(p)
+        if t := await self._resolve_one(p):
+            return t
+        if p.alt_title:  # the file name was junk or unknown: try the caption's title
+            import dataclasses
+            return await self._resolve_one(dataclasses.replace(p, title=p.alt_title, alt_title=""))
+        return None
 
     async def _resolve_one(self, p: Parsed) -> dict | None:
         raw_key = title_key(p.title)

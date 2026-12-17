@@ -58,3 +58,13 @@ def test_alias_remembered(lib):
 def test_folder_key_ignores_plex_id_tag():
     assert folder_name_key("The Chef (2020) {tmdb-112646}") == ("chef", 2020)
     assert folder_name_key("Fauda [tvdb-291866]") == ("fauda", None)
+
+
+def test_caption_title_when_file_name_is_junk(lib):
+    m = Matcher(settings(lib), Catalog(":memory:"))
+    cap = "Fauda - עונה 5 פרק 6\n\nאיכות: 1080p WEB-DL"
+    for fn in ("6_c4748edb.mp4", "direct_1797172195.variant-1.mkv"):
+        p = parse(fn, cap)
+        t = asyncio.run(m.resolve(p))
+        assert t and t["folder"] == "shows/Fauda", fn
+        assert (p.season, p.episode) == (5, 6)

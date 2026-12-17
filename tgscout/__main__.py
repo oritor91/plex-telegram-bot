@@ -5,6 +5,7 @@
   channels add <ref>...      watch these channels (@name, t.me link or numeric id)
   channels remove <ref>
   dryrun [--limit N]         parse + match the last N videos of each watched channel; downloads nothing
+  rematch [--days N]         match again the unmatched posts of the last N days (file name, then caption)
   run                        the service (watcher, downloader, bot, API)
 """
 from __future__ import annotations
@@ -114,6 +115,8 @@ def main():
     al = sub.add_parser("alias")
     al.add_argument("post_title")
     al.add_argument("title")
+    rm = sub.add_parser("rematch")
+    rm.add_argument("--days", type=int, default=60)
     sub.add_parser("run")
     a = ap.parse_args()
 
@@ -134,9 +137,30 @@ def main():
                               "folder": a.title if "/" in a.title else None})
         cat.put_alias(title_key(a.post_title), canon)
         return print(f"{a.post_title!r} → {canon!r}")
+    if a.cmd == "rematch":
+        return asyncio.run(cmd_rematch(s, cat, a.days))
     if a.cmd == "run":
         from .service import main as run
         return asyncio.run(run(s, cat))
+
+
+async def cmd_rematch(s, cat, days: int):
+    import time
+
+    from .match import Matcher
+    from .parse import parse
+    rows = cat.q("SELECT * FROM items WHERE title_key IS NULL AND posted_at > ? ORDER BY posted_at DESC", int(time.time()) - days * 86400)
+    n = 0
+    async with aiohttp.ClientSession() as http:
+        m = Matcher(s, cat, http)
+        for it in rows:
+            t = await m.resolve(parse(it["file_name"], it["caption"]))
+            if t:
+                cat.x("UPDATE items SET title_key=?, kind=? WHERE id=? AND title_key IS NULL", t["title_key"],
+                      "episode" if t["kind"] == "show" else "movie", it["id"])
+                n += 1
+                print(f"  {it['id']}: {(it['file_name'] or '')[:40]} → {t['name']}")
+    print(f"Matched {n} of {len(rows)} unmatched posts")
 
 
 if __name__ == "__main__":
