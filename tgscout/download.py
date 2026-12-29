@@ -17,6 +17,22 @@ from .parse import parse
 
 log = logging.getLogger("tgscout.download")
 CHUNK = 512 * 1024
+# Telegram's file servers time out now and then ("Telegram is having internal issues … GetFileRequest"); Telethon gives
+# up after 6 tries with "Request was unsuccessful 6 time(s)". Such a job waits and resumes from its .part instead of
+# failing (and messaging the family); a try that got further starts the count over.
+RETRY_DELAYS = (60, 120, 300, 600, 900, 1800)
+
+
+def transient(e: BaseException) -> bool:
+    if isinstance(e, (TimeoutError, ConnectionError)):
+        return True
+    if isinstance(e, ValueError) and "Request was unsuccessful" in str(e):
+        return True
+    try:
+        from telethon.errors import FloodWaitError, ServerError, TimedOutError
+        return isinstance(e, (ServerError, TimedOutError, FloodWaitError))
+    except ImportError:  # pragma: no cover
+        return False
 _BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 SPLIT_RE = re.compile(r"\.\d{3}$")
 
@@ -89,6 +105,9 @@ class Downloader:
         self.cancelled: set[int] = set()
         self.pausing: set[int] = set()
         self.paused_reason: str | None = None
+        self.retries: dict[int, int] = {}  # job id -> tries in a row that got nowhere
+        self.not_before: dict[int, float] = {}  # job id -> don't claim before this time
+        self.retry_delays = RETRY_DELAYS
         self._tasks: list[asyncio.Task] = []
 
     def start(self):
@@ -98,8 +117,9 @@ class Downloader:
         self.wake.set()
 
     def enqueue(self, item_id: int, title: dict, reason: str, who: str | None = None) -> dict:
-        existing = self.cat.one("SELECT * FROM jobs WHERE item_id=? AND state IN ('queued','running','done')", item_id)
-        if existing:
+        existing = self.cat.one("SELECT * FROM jobs WHERE item_id=? AND state IN ('queued','running','done') ORDER BY id DESC", item_id)
+        # A finished job only counts while its file is still there: a deleted episode can be asked for again.
+        if existing and not (existing["state"] == "done" and not Path(existing["dest"]).exists()):
             return existing
         item = self.cat.item(item_id)
         dest = destination(self.s, title, item)
@@ -141,6 +161,8 @@ class Downloader:
             self.publish("job", self.cat.one("SELECT * FROM jobs WHERE id=?", jid))
 
     def resume(self, jid: int):
+        self.not_before.pop(jid, None)
+        self.retries.pop(jid, None)
         self.cancelled.discard(jid)
         self.pausing.discard(jid)
         if self.cat.x("UPDATE jobs SET state='queued', error=NULL, finished_at=NULL WHERE id=? AND state IN ('failed','cancelled','paused')", jid):
@@ -163,7 +185,9 @@ class Downloader:
         return n
 
     def _claim(self) -> dict | None:
-        row = self.cat.one("SELECT * FROM jobs WHERE state='queued' ORDER BY id LIMIT 1")
+        now = time.time()
+        row = next((j for j in self.cat.q("SELECT * FROM jobs WHERE state='queued' ORDER BY id")
+                    if self.not_before.get(j["id"], 0) <= now), None)
         if not row:
             return None
         if self.cat.x("UPDATE jobs SET state='running', started_at=? WHERE id=? AND state='queued'",
@@ -187,6 +211,8 @@ class Downloader:
             await self._run(job)
 
     def _finish(self, job: dict, state: str, error: str | None = None):
+        self.retries.pop(job["id"], None)
+        self.not_before.pop(job["id"], None)
         self.cat.x("UPDATE jobs SET state=?, error=?, finished_at=? WHERE id=?", state, error, int(time.time()), job["id"])
         if state == "done":
             self.cat.x("UPDATE items SET status='downloaded' WHERE id=?", job["item_id"])
@@ -200,6 +226,7 @@ class Downloader:
         item = self.cat.item(job["item_id"])
         dest = Path(job["dest"])
         part = self.s.incoming / f"job-{job['id']}.part"
+        offset = done = 0
         try:
             await guarded(self.s.incoming.mkdir, 0o755, True, True)
             free = (await guarded(shutil.disk_usage, self.s.incoming)).free
@@ -250,7 +277,18 @@ class Downloader:
             self.paused_reason = str(e)
             self.cat.x("UPDATE jobs SET state='queued', error=? WHERE id=?", f"Drive not responding: {e}", job["id"])
         except Exception as e:  # noqa: BLE001
-            log.exception("job %s failed", job["id"])
+            jid = job["id"]
+            n = (0 if done > offset else self.retries.get(jid, 0)) + 1
+            if transient(e) and n <= len(self.retry_delays):
+                wait = self.retry_delays[n - 1]
+                log.warning("job %s: %s — retry %d/%d in %ds", jid, e, n, len(self.retry_delays), wait)
+                self.retries[jid] = n
+                self.not_before[jid] = time.time() + wait
+                self.cat.x("UPDATE jobs SET state='queued', bytes=?, error=? WHERE id=?", done, f"Telegram hiccup; trying again in {max(1, wait // 60)} min", jid)
+                self.publish("job", self.cat.one("SELECT * FROM jobs WHERE id=?", jid))
+                asyncio.get_running_loop().call_later(wait + 0.01, self.wake.set)
+                return
+            log.exception("job %s failed", jid)
             self._finish(job, "failed", str(e)[:300])
 
     async def _maybe_join(self, job, item, part: Path, dest: Path):

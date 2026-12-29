@@ -143,3 +143,93 @@ def test_new_folder_carries_tmdb_tag(tmp_path):
     assert d == tmp_path / "shows/The Chef (2020) {tmdb-112646}/Season 03/The Chef - S03E02.mp4"
     m = destination(s, {"name": "Oppenheimer", "kind": "movie", "year": 2023, "tmdb_id": 872585}, {"file_name": "o.mkv"})
     assert m.parent.name == "Oppenheimer (2023) {tmdb-872585}" and m.name == "Oppenheimer (2023).mkv"
+
+
+def test_telegram_hiccup_retries_and_resumes(tmp_path):
+    s = settings(tmp_path)
+    cat = Catalog(":memory:")
+    data = bytes(range(256)) * (CHUNK * 4 // 256)
+    iid = cat.add_item({"channel_id": 1, "msg_id": 1, "posted_at": 0, "file_name": "f.mkv", "size": len(data),
+                        "kind": "episode", "season": 1, "episode": 1})
+    s.incoming.mkdir(parents=True)
+    offsets, done, states = [], [], []
+    fails = {"left": 3}
+
+    async def open_stream(item, offset):
+        offsets.append(offset)
+        async def gen():
+            for i in range(offset, len(data), CHUNK):
+                if fails["left"] and i >= offset + CHUNK:  # one chunk of progress, then Telegram times out
+                    fails["left"] -= 1
+                    raise ValueError("Request was unsuccessful 6 time(s)")
+                yield data[i:i + CHUNK]
+        return gen()
+
+    async def on_done(job, dest):
+        done.append(dest)
+
+    async def main():
+        d = Downloader(s, cat, open_stream, lambda k, v: states.append(v.get("state")) if k == "job" else None, on_done)
+        d.retry_delays = (0.01, 0.01)  # two tries in a row without progress would fail; progress resets the count
+        d.start()
+        d.enqueue(iid, {"name": "Show", "kind": "show"}, "manual")
+        for _ in range(200):
+            await asyncio.sleep(0.02)
+            if done:
+                break
+        for t in d._tasks:
+            t.cancel()
+
+    asyncio.run(main())
+    assert offsets == [0, CHUNK, 2 * CHUNK, 3 * CHUNK]
+    assert done and done[0].read_bytes() == data
+    assert "failed" not in states
+    assert cat.one("SELECT state FROM jobs")["state"] == "done"
+
+
+def test_hiccup_without_progress_fails_after_the_retries(tmp_path):
+    s = settings(tmp_path)
+    cat = Catalog(":memory:")
+    iid = cat.add_item({"channel_id": 1, "msg_id": 1, "posted_at": 0, "file_name": "f.mkv", "size": CHUNK,
+                        "kind": "episode", "season": 1, "episode": 1})
+    s.incoming.mkdir(parents=True)
+    calls = []
+
+    async def open_stream(item, offset):
+        calls.append(offset)
+        async def gen():
+            raise ValueError("Request was unsuccessful 6 time(s)")
+            yield b""
+        return gen()
+
+    async def main():
+        d = Downloader(s, cat, open_stream, lambda k, v: None, None)
+        d.retry_delays = (0.01, 0.01)
+        d.start()
+        d.enqueue(iid, {"name": "Show", "kind": "show"}, "manual")
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if cat.one("SELECT state FROM jobs")["state"] == "failed":
+                break
+        for t in d._tasks:
+            t.cancel()
+
+    asyncio.run(main())
+    assert len(calls) == 3
+    assert cat.one("SELECT state FROM jobs")["state"] == "failed"
+
+
+def test_done_job_with_deleted_file_can_be_asked_again(tmp_path):
+    s = settings(tmp_path)
+    cat = Catalog(":memory:")
+    iid = cat.add_item({"channel_id": 1, "msg_id": 1, "posted_at": 0, "file_name": "f.mkv", "size": 1,
+                        "kind": "episode", "season": 1, "episode": 1})
+    d = Downloader(s, cat, None, lambda k, v: None, None)
+    first = d.enqueue(iid, {"name": "Show", "kind": "show"}, "manual")
+    cat.x("UPDATE jobs SET state='done' WHERE id=?", first["id"])
+    Path(first["dest"]).parent.mkdir(parents=True)
+    Path(first["dest"]).write_bytes(b"x")
+    assert d.enqueue(iid, {"name": "Show", "kind": "show"}, "manual")["id"] == first["id"]  # still there: same job
+    Path(first["dest"]).unlink()
+    again = d.enqueue(iid, {"name": "Show", "kind": "show"}, "manual")
+    assert again["id"] != first["id"] and again["state"] == "queued"
